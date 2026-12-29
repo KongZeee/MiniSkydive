@@ -1,5 +1,7 @@
 # MiniSkydive Windows 10/11 (x64) 使用指南
 
+本分支提供可选的 [Qt Quick 流畅版](../windows/quick/README.md)，支持原生玻璃、托盘、全局隐藏与独立退出。下面的上游安装包仍然使用原版界面。
+
 MiniSkydive 原生支持 Windows 10 / 11（x64），无 Electron 臃肿依赖，提供底部悬浮条、全屏鼠标穿透透明墨迹 / 字幕 / **虚拟 AI 鼠标光标（Virtual AI Cursor）**画布（`WS_EX_LAYERED | WS_EX_TRANSPARENT`，在 Win10 2004+ / Win11 上自动开启截图自排除以防光标遮挡视觉识别）、高分屏 Per-Monitor DPI v2 零偏移坐标映射、Win32 `SendInput` 中文/Emoji 直接输入、原生全双工 **OpenAI Realtime** 与 **Google Gemini Live** 实时流式接口（自动兼容 Clash / v2rayN 系统代理），以及内置离线 `SenseVoice-Small int8` 本地流式语音识别。
 
 ## 方式一 · 单文件安装包（`.exe`）

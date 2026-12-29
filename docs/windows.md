@@ -1,5 +1,7 @@
 # MiniSkydive for Windows 10/11 (x64)
 
+This branch also offers an [optional Qt Quick frontend](../windows/quick/README.md) with a native glass backdrop, tray controls and a global show/hide shortcut. The upstream releases below still open the classic frontend.
+
 MiniSkydive runs natively on Windows 10 & Windows 11 (x64) with a lightweight native floating companion bar, a click-through full-screen ink, caption & **Virtual AI Cursor** overlay (`WS_EX_LAYERED | WS_EX_TRANSPARENT`, excluded from self-capture on Win10 2004+/Win11), Per-Monitor DPI Awareness v2, Win32 `SendInput` Unicode/CJK injection, full-duplex **OpenAI Realtime** & **Google Gemini Live** WebSocket streaming (Clash / v2rayN System Proxy compatible), and built-in local `SenseVoice-Small int8` streaming speech recognition.
 
 ## Option 1 · Standalone Installer (`.exe`)

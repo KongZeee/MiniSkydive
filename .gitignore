@@ -37,3 +37,6 @@ android/keystore/
 # Windows PyInstaller build outputs
 windows/build/
 windows/*.spec
+windows/quick-packages/
+windows/quick/qa-*.png
+windows/quick/perf.json

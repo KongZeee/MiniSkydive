@@ -1,0 +1,543 @@
+"""MiniSkydive Quick, Windows Qt Quick front end. Started from the installation's private venv."""
+
+import ctypes
+import json
+import logging
+import os
+import statistics
+import sys
+import time
+import traceback
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = (
+    HERE.parents[1]
+    if (HERE.parent / "miniskydive_win.py").is_file()
+    else Path(os.environ["LOCALAPPDATA"]) / "Programs" / "MiniSkydive"
+)
+WIN = ROOT / "windows"
+PACK = WIN / "quick-packages"
+sys.path[:0] = list(map(str, [HERE, PACK, WIN, ROOT / "src"]))
+os.environ.setdefault("QSG_RENDER_LOOP", "threaded")
+os.environ.setdefault("QSG_RHI_BACKEND", "d3d11")
+os.environ["QT_QUICK_CONTROLS_STYLE"] = "Basic"
+os.environ.setdefault("QT_ENABLE_HIGHDPI_SCALING", "1")
+TEST = "--bench" in sys.argv or "--layout" in sys.argv or "--sample" in sys.argv
+LOG = Path.cwd() if TEST else ROOT / "runs"
+LOG.mkdir(exist_ok=True, parents=True)
+if sys.stderr is None:
+    sys.stderr = open(LOG / "quick-ui.log", "a", encoding="utf-8", buffering=1)
+if sys.stdout is None:
+    sys.stdout = sys.stderr
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
+log = logging.getLogger("quick")
+from PySide6.QtCore import QLockFile, QObject, Qt, QTimer, QUrl, Signal, Slot
+from PySide6.QtGui import QIcon, QSurfaceFormat
+from PySide6.QtNetwork import QLocalServer, QLocalSocket
+from PySide6.QtQml import QQmlApplicationEngine
+from PySide6.QtQuick import QQuickWindow
+from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
+
+import transport
+from glass import Glass
+from shortcuts import ToggleShortcut, offset_for_original
+
+
+class Bridge(QObject):
+    changed = Signal(str, "QVariant")
+    incoming = Signal(str, object)
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.app = app
+        self.fx = Glass(self)
+        self.windows = {}
+        self.live = False
+        self.client = None
+        self.pending = None
+        self.hidden = False
+        self.tray = None
+        self.shortcut = None
+        self.tasks = []
+        self.session = False
+        self.config = transport.preferences()
+        if TEST:
+            self.config.update(
+                url="http://127.0.0.1:8000/v1",
+                model="your-vision-model",
+                dialect="deepseek",
+                theme="glass",
+                ui_language="zh-CN",
+                zh=True,
+                hasKey=False,
+                hasAsrKey=False,
+                asr_mode="local",
+                tts_enabled=False,
+                asr_profile="sensevoice-small",
+                device_target="windows",
+                virtual_cursor=True,
+            )
+        self.fx.apply(self.config["theme"])
+        self.incoming.connect(self.process, Qt.QueuedConnection)
+        self.closed = False
+        app.styleHints().colorSchemeChanged.connect(self.update_style)
+
+    def update_style(self, *args):
+        self.changed.emit("system_light", self.systemLight())
+
+    @Slot(result=bool)
+    def systemLight(self):
+        return self.app.styleHints().colorScheme() == Qt.ColorScheme.Light
+
+    @Slot(result=str)
+    def chord(self):
+        return self.shortcut.label if self.shortcut else ""
+
+    @Slot(result="QVariantMap")
+    def initial(self):
+        return self.config
+
+    @Slot(str)
+    def action(self, kind):
+        if kind == "quit":
+            for w in self.windows.values():
+                w.hide()
+            self.app.quit()
+        elif kind == "stop":
+            self.pending = None
+            if self.client:
+                self.client.stop()
+            self.changed.emit("stop", True)
+        elif kind == "mic":
+            if self.pending:
+                self.action("stop")
+                return
+            if self.live:
+                if self.client:
+                    self.client.toggle(False)
+                self.process("live_state", dict(on=False, status_hint="Paused"))
+            else:
+                self.request("mic", "")
+        elif kind == "clear":
+            self.changed.emit("clear", True)
+        elif kind == "toggle":
+            w = self.windows["dock"]
+            self.action("hide" if w.isVisible() and w.windowState() != Qt.WindowMinimized else "open")
+        elif kind == "hide":
+            if self.hidden:
+                return
+            self.hidden = True
+            self.action("stop")
+            if self.client and (self.live or self.client.live_on):
+                self.client.toggle(False)
+            self.process("live_state", dict(on=False, status_hint="Paused"))
+            for w in self.windows.values():
+                if w.isVisible():
+                    w.hide()
+        elif kind == "open":
+            self.hidden = False
+            w = self.windows["dock"]
+            if w.windowState() == Qt.WindowMinimized:
+                w.showNormal()
+            elif not w.isVisible():
+                w.show()
+            w.raise_()
+            w.requestActivate()
+        elif kind == "settings":
+            self.action("open")
+            self.changed.emit("panel", 0)
+
+    @Slot(str)
+    def clipboard(self, txt):
+        self.app.clipboard().setText(txt)
+
+    @Slot(str, result=bool)
+    def submit(self, text):
+        return bool(text.strip()) and self.request("text", text.strip())
+
+    def request(self, kind, text):
+        if TEST:
+            self.changed.emit("say", "预览模式 · 已停用桌面操作")
+            return False
+        if self.pending:
+            return False
+        if not self.config.get("model") or self.config["model"] == "your-vision-model":
+            self.action("settings")
+            self.changed.emit(
+                "say", "请先配置视觉模型" if self.config["zh"] else "Configure a vision model first"
+            )
+            return False
+        if not self.client:
+            self.client = transport.Client(self.incoming)
+        if not self.session or self.client.out_queue is None:
+            self.pending = (kind, text)
+            self.changed.emit("pending", True)
+            self.client.start()
+            return True
+        if kind == "mic":
+            if self.client.toggle(True):
+                self.process("live_state", dict(on=True, status_hint="Listening"))
+                return True
+        else:
+            self.client.tts_player.stop()
+            if self.client._post_net("json", {"type": "input.text.append", "data": {"text": text}}):
+                self.changed.emit("started", text)
+                return True
+        self.changed.emit(
+            "say", "连接已断开，请重试" if self.config["zh"] else "Disconnected. Retry when connected."
+        )
+        return False
+
+    def retry_pending(self):
+        if self.pending and self.session and self.client and self.client.out_queue is not None:
+            kind, text = self.pending
+            self.pending = None
+            self.changed.emit("pending", False)
+            if not self.request(kind, text) and text:
+                self.changed.emit("restore", text)
+
+    @Slot(str, object)
+    def process(self, kind, data):
+        if self.closed:
+            return
+        if kind == "toggle_ui":
+            self.action("toggle")
+            return
+        if self.hidden:
+            if kind in ("cursor", "ink", "ripple", "say", "uipi_warn"):
+                return
+            if kind == "live_state" and data.get("on"):
+                if self.client:
+                    self.client.toggle(False)
+                return
+        if kind == "session_started":
+            self.session = True
+            for t in self.tasks:
+                if t["state"] == "active":
+                    t["state"] = "stopped"
+            self.changed.emit("history", self.tasks)
+            QTimer.singleShot(10, self.retry_pending)
+        elif kind == "live_state":
+            self.live = bool(data["on"])
+        elif kind == "status":
+            name = data[0] if isinstance(data, list) else data
+            if name in ("Offline", "Reconnecting"):
+                self.session = False
+                self.live = False
+                if self.client:
+                    self.client.toggle(False)
+                if self.pending:
+                    self.changed.emit("restore", self.pending[1])
+                    self.pending = None
+                self.changed.emit("stop", True)
+                self.changed.emit("live_state", {"on": False})
+            if not isinstance(data, list):
+                data = [name, name]
+        elif kind == "task":
+            key = data.get("rowkey") or str(time.perf_counter())
+            row = next((t for t in self.tasks if t["id"] == key), None)
+            if not row:
+                row = dict(id=key, title="", time=time.strftime("%H:%M"), notes=[], state="active")
+                self.tasks.insert(0, row)
+                del self.tasks[40:]
+            row["title"] = str(data.get("title") or data.get("goal") or row["title"])
+            row["state"] = str(data.get("state") or row["state"])
+            notes = data.get("notes", [])
+            if notes:
+                row["notes"] = [str(n) for n in notes]
+            elif data.get("note"):
+                row["notes"].append(str(data.get("note")))
+            self.changed.emit("history", self.tasks)
+            data = row
+        elif kind == "display_bounds":
+            if self.client:
+                self.client.origin_x, self.client.origin_y, self.client.screen_w, self.client.screen_h = (
+                    data
+                )
+            self.position_overlay(data)
+        elif kind == "ink":
+            data = dict(data)
+            data["color"] = transport.ms._resolve_hex_color(
+                data.get("color"), "#ffb23b" if data.get("shape") == "marker" else "#ff625e"
+            )
+        self.changed.emit(kind, data)
+
+    @Slot("QVariantMap", result=str)
+    def save(self, record):
+        try:
+            if TEST:
+                self.config.update({k: v for k, v in record.items() if k not in ("token", "asr_api_key")})
+                self.config["zh"] = transport.ms.resolve_language(self.config["ui_language"]) == "zh-CN"
+            else:
+                self.config = transport.save_options(record)
+            if self.client:
+                self.client.options(self.config)
+                self.client.apply()
+            self.changed.emit("settings", self.config)
+            self.fx.apply(self.config["theme"])
+            return ""
+        except ValueError as e:
+            return "key" if str(e) == "newkey" else "format"
+        except OSError:
+            return "write"
+
+    @Slot(str)
+    def drag(self, name):
+        self.windows[name].startSystemMove()
+
+    @Slot(float, float)
+    def tilt(self, x, y):
+        self.fx.tilt(x, y)
+
+    @Slot(str)
+    def place(self, name):
+        w = self.windows[name]
+        dock = self.windows["dock"]
+        rect = dock.screen().availableGeometry()
+        if name == "reply":
+            x = dock.x() + (dock.width() - w.width()) // 2
+            y = dock.y() - w.height() - 12
+            if y < rect.top() + 4:
+                y = dock.y() + dock.height() + 12
+        else:
+            x = rect.center().x() - w.width() // 2
+            y = rect.center().y() - w.height() // 2
+        w.setPosition(
+            max(rect.left(), min(x, rect.right() - w.width() + 1)),
+            max(rect.top(), min(y, rect.bottom() - w.height() + 1)),
+        )
+
+    def position_overlay(self, bounds=None):
+        w = self.windows["ink"]
+        screens = self.app.screens()
+        target = self.app.primaryScreen()
+        if bounds:
+            target = min(
+                screens, key=lambda s: abs(s.geometry().x() - bounds[0]) + abs(s.geometry().y() - bounds[1])
+            )
+        if w.screen() != target:
+            self.changed.emit("clear", True)
+            w.setScreen(target)
+            self.windows["overlay"].setScreen(target)
+        if w.geometry() != target.geometry():
+            w.setGeometry(target.geometry())
+
+    def finish(self):
+        if self.closed:
+            return
+        self.closed = True
+        if self.tray:
+            self.tray.hide()
+        if self.shortcut:
+            self.shortcut.close()
+        self.fx.close()
+        if self.client:
+            self.client.close()
+
+
+def measure(app, bridge):
+    from PySide6.QtCore import QMetaObject
+
+    overlay = bridge.windows["overlay"]
+    dock = bridge.windows["dock"]
+    panel = bridge.windows["panel"]
+    frames = {x: [] for x in ["dock", "overlay"]}
+    for key in frames if "--bench" in sys.argv else ():
+        bridge.windows[key].frameSwapped.connect(
+            lambda k=key: frames[k].append(time.perf_counter()), Qt.DirectConnection
+        )
+
+    def invoke(name):
+        QMetaObject.invokeMethod(dock, name, Qt.DirectConnection)
+
+    def sample():
+        invoke("sample")
+
+    def animate():
+        invoke("bench")
+
+    def snap(k, name=None):
+        w = bridge.windows[k]
+        if w.isVisible():
+            w.grabWindow().save(str(LOG / ("qa-" + (name or k) + ".png")))
+
+    def final():
+        screen = dock.screen()
+        size = screen.geometry().size() * screen.devicePixelRatio()
+        report = {
+            "native": len(bridge.fx.fx),
+            "lens": bool(getattr(bridge.fx.fx.get(dock), "lens", None)),
+            "renderer": str(dock.rendererInterface().graphicsApi()),
+            "screenHz": screen.refreshRate(),
+            "resolution": [size.width(), size.height()],
+            "metric": "Qt frameSwapped, continuous synthetic motion",
+        }
+        for k, ts in frames.items():
+            if len(ts) < 4:
+                continue
+            a = ts[0] + 0.6
+            t = [x for x in ts if a < x < a + 4]
+            if len(t) < 3:
+                continue
+            ms = [1000 * (b - a) for a, b in zip(t, t[1:])]
+            report[k] = dict(
+                frames=len(t),
+                span=round(t[-1] - t[0], 2),
+                fps=round(1000 / statistics.mean(ms), 1),
+                p50=round(statistics.median(ms), 2),
+                p95=round(statistics.quantiles(ms, n=20)[18], 2),
+                p99=round(statistics.quantiles(ms, n=100)[98], 2),
+                above16=sum(m > 16.67 for m in ms),
+            )
+        report["viewport"] = [overlay.x(), overlay.y(), overlay.width(), overlay.height()]
+        print("MEASURE", json.dumps(report))
+        (LOG / "perf.json").write_text(json.dumps(report, indent=2))
+        app.quit()
+
+    if "--bench" in sys.argv:
+        QTimer.singleShot(300, animate)
+        QTimer.singleShot(5650, final)
+    elif "--layout" in sys.argv:
+        QTimer.singleShot(450, lambda: snap("dock"))
+        for i in range(5):
+            QTimer.singleShot(650 + 630 * i, lambda k=i: bridge.changed.emit("panel", k))
+            QTimer.singleShot(1150 + 630 * i, lambda k=i: snap("panel", f"panel{k}"))
+
+        def drawtest():
+            panel.hide()
+            sample()
+            bridge.process("ink", dict(shape="label", params=dict(text="MiniSkydive", nx=0.42, ny=0.39)))
+            bridge.process(
+                "ink",
+                dict(shape="pen", params=dict(norm_points=[[0.42, 0.45], [0.48, 0.45], [0.50, 0.43]])),
+            )
+            bridge.process("cursor", [940, 320, "click"])
+            bridge.process("ripple", [940, 320])
+
+        QTimer.singleShot(
+            2900,
+            lambda: bridge.process(
+                "task", dict(rowkey="qa", title="查看文档标题", state="done", notes=["已读取测试文档。"])
+            ),
+        )
+        QTimer.singleShot(3830, drawtest)
+        QTimer.singleShot(4100, lambda: snap("reply"))
+        QTimer.singleShot(4400, lambda: snap("overlay"))
+        QTimer.singleShot(4800, lambda: snap("dock", "active"))
+        QTimer.singleShot(5050, app.quit)
+    else:
+        QTimer.singleShot(250, sample)
+        QTimer.singleShot(7000, app.quit)
+
+
+def main():
+    QQuickWindow.setDefaultAlphaBuffer(True)
+    fmt = QSurfaceFormat()
+    fmt.setAlphaBufferSize(8)
+    fmt.setSwapInterval(1)
+    QSurfaceFormat.setDefaultFormat(fmt)
+    if not TEST:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("MiniSkydive.Quick.Windows")
+    app = QApplication([sys.argv[0]])
+    app.setApplicationName("MiniSkydive Quick")
+    app.setQuitOnLastWindowClosed(False)
+    # The installer includes an ICO, while a source checkout ships the PNG.
+    icon = ROOT / "assets/MiniSkydive.ico"
+    app.setWindowIcon(QIcon(str(icon if icon.is_file() else ROOT / "assets/logo.png")))
+    server = QLocalServer()
+    if not TEST:
+        name = "MiniSkydive-Quick-" + os.environ.get("USERNAME", "user")
+        server.setSocketOptions(QLocalServer.UserAccessOption)
+        lock = QLockFile(str(LOG / "quick-ui.lock"))
+        lock.setStaleLockTime(0)
+        if not lock.tryLock(0):
+            for _ in range(15):
+                client = QLocalSocket()
+                client.connectToServer(name)
+                if client.waitForConnected(160):
+                    client.disconnectFromServer()
+                    return 0
+                time.sleep(0.08)
+            return 1
+        if not server.listen(name):
+            raise RuntimeError(server.errorString())
+    bridge = Bridge(app)
+    if not TEST:
+        bridge.shortcut = ToggleShortcut(bridge.incoming)
+        log.info("Show/hide shortcut %s", bridge.chord() or "unavailable")
+    engine = QQmlApplicationEngine()
+    engine.rootContext().setContextProperty("bridge", bridge)
+    engine.load(QUrl.fromLocalFile(str(HERE / "Dock.qml")))
+    if not engine.rootObjects():
+        return 2
+    dock = engine.rootObjects()[0]
+    bridge.windows["dock"] = dock
+    for name in ("reply", "panel", "overlay", "ink"):
+        w = dock.findChild(QQuickWindow, name)
+        if not w:
+            raise RuntimeError(name)
+        bridge.windows[name] = w
+    for w in bridge.windows.values():
+        bridge.fx.register(w)
+    bridge.position_overlay()
+    r = dock.screen().availableGeometry()
+    dock.setPosition(r.center().x() - dock.width() // 2, r.bottom() - dock.height() - 24)
+    if not TEST:
+        offset_for_original(dock)
+    dock.show()
+
+    def activate():
+        while server.hasPendingConnections():
+            server.nextPendingConnection().deleteLater()
+        bridge.action("open")
+
+    server.newConnection.connect(activate)
+    app.aboutToQuit.connect(bridge.finish)
+    if TEST:
+        measure(app, bridge)
+    else:
+        tray = QSystemTrayIcon(app.windowIcon(), app)
+        bridge.tray = tray
+        tray.setToolTip("MiniSkydive 流畅版  " + bridge.chord())
+        menu = QMenu()
+        for label, action in [
+            ("显示悬浮条", "open"),
+            ("隐藏并暂停", "hide"),
+            ("停止任务", "stop"),
+            ("设置", "settings"),
+            ("退出 MiniSkydive", "quit"),
+        ]:
+            if action == "quit":
+                menu.addSeparator()
+            item = menu.addAction(label)
+            item.setData(action)
+            item.triggered.connect(lambda _=False, k=action: bridge.action(k))
+        tray.setContextMenu(menu)
+        tray.activated.connect(
+            lambda why: bridge.action("open") if why == QSystemTrayIcon.Trigger else None
+        )
+        tray.show()
+        log.info(
+            "Tray available=%s visible=%s icon=%s",
+            tray.isSystemTrayAvailable(),
+            tray.isVisible(),
+            not tray.icon().isNull(),
+        )
+    exitcode = app.exec()
+    bridge.finish()
+    return exitcode
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception:
+        traceback.print_exc()
+        if not TEST:
+            import ctypes
+
+            ctypes.windll.user32.MessageBoxW(
+                None, "启动失败。请查看 runs\\quick-ui.log。原版仍可使用。", "MiniSkydive Quick", 16
+            )
+        raise

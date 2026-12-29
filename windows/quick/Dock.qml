@@ -1,0 +1,288 @@
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Layouts
+
+Window {
+    id: dock
+    objectName: "dock"
+    title: "MiniSkydive Quick"
+    color: "transparent"
+    flags: Qt.Window | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.NoDropShadowWindowHint
+    width: Math.min(610, Screen.desktopAvailableWidth-24)
+    height: 66
+    property bool demo: false
+    property bool pending: false
+    property bool taskBusy: false
+    property bool busy: pending || taskBusy
+    property bool live: false
+    property bool hearing: false
+    property bool online: false
+    property string phase: ""
+    property string lastText: ""
+    property var cfg: bridge.initial()
+    property bool systemLight:bridge.systemLight()
+    property string hotkey:bridge.chord()
+    property bool light: cfg.theme==="light" || (cfg.theme==="auto" && systemLight)
+    property bool glass: cfg.theme==="glass"
+    property bool cn: cfg.zh
+    readonly property color fg:light?"#14203a":"#f5f9ff"
+    readonly property color sub:light?"#495c72":"#bed2e8"
+    readonly property color muted:light?"#63778d":"#afc2da"
+    readonly property color accent: light?"#005cc2":"#81deff"
+    readonly property color card: light?"#91ffffff":"#1173a5da"
+    readonly property color edge: light?"#2d0c385d":"#23b3daff"
+    readonly property string family:cn?"Microsoft YaHei UI":"Segoe UI Variable"
+    property var recent:[]
+    property real cursorX: 0.35
+    property real highlight: hover.hovered||demo?1:0
+    Behavior on cursorX {NumberAnimation {duration:140;easing.type:Easing.OutQuad}}
+    Behavior on highlight {NumberAnimation {duration:260}}
+    function t(zh,en) { return cn?zh:en }
+    function openTab(index){panel.openTab(index)}
+    function note(txt) {
+        if (txt!==undefined && (""+txt).length) {
+            lastText=""+txt
+            reply.showMessage(lastText)
+        }
+    }
+    function restoreTask(txt) {entry.text=txt;entry.forceActiveFocus()}
+    function attempt() {
+        if (busy) {bridge.action("stop");return}
+        if (entry.text.trim().length && bridge.submit(entry.text.trim()))entry.clear()
+    }
+    function sample(){
+        live=true; hearing=true; online=true
+        note(t("已准备好。点击左边的声波可以暂停语音。","Ready. Tap the waveform to pause."))
+    }
+    function bench(){
+        demo=true; live=true; hearing=true; online=true
+        marks.simulate()
+        benchTimer.start()
+    }
+    property bool benchRight: false
+    Timer { id:benchTimer; interval:150; repeat:true; onTriggered:{dock.benchRight=!dock.benchRight; dock.cursorX=dock.benchRight?.89:.07;marks.simulate()} }
+    Connections {
+        target: bridge
+        function onChanged(kind,v) {
+            switch(kind){
+            case "system_light":dock.systemLight=v;break
+            case "live_state": dock.live=!!v.on; dock.hearing=false;break
+            case "settings":dock.cfg=v; if(!dock.cfg.virtual_cursor)marks.hideCursor();break
+            case "history":dock.recent=v;break
+            case "session_started":dock.online=true;break
+            case "started":dock.taskBusy=true;dock.phase="";reply.hide();break
+            case "pending":dock.pending=v;break
+            case "restore":if(v && !entry.text.length)entry.text=v;break
+            case "task":dock.taskBusy=v.state==="active";break
+            case "panel":dock.openTab(v);break
+            case "ink":
+                if(v.shape==="caption")dock.note(v.params.text)
+                else if(v.shape==="clear"){marks.clearAll();annotations.clearAll();reply.hide()}
+                else annotations.ink(v)
+                break
+            case "say":case "uipi_warn":dock.note(v);break
+            case "status":
+                var label=String(v[0]).toLowerCase()
+                dock.hearing=label==="hearing"
+                if (["thinking","planning","working","search","action","tool"].indexOf(label)>=0) {
+                    dock.taskBusy=true
+                    dock.phase=(v[1]!==v[0]) ? String(v[1]):""
+                }
+                if(["paused","idle","listening","offline","reconnecting"].indexOf(label)>=0) {
+                    dock.phase=""
+                    dock.taskBusy=dock.recent.some(function(e){return e.state==="active"})
+                }
+                if(["offline","reconnecting"].indexOf(label)>=0) {
+                    dock.online=false
+                    if(dock.visible)dock.note(dock.t("连接已断开，请检查本地服务后重试。","Disconnected. Check the local service and retry."))
+                }
+                break
+            case "cursor":if(dock.cfg.virtual_cursor)marks.moveAt(v[0],v[1],v[2]);break
+            case "ripple":if(dock.cfg.virtual_cursor)marks.pulse(v[0],v[1]);break
+            case "stop":dock.pending=dock.taskBusy=dock.hearing=false;dock.phase="";marks.clearAll();annotations.clearAll();reply.hide();break
+            case "clear":marks.clearAll();annotations.clearAll();reply.hide();break
+            }
+        }
+    }
+    onClosing: function(close) { close.accepted=false; bridge.action("quit") }
+    onXChanged: if(reply.visible) bridge.place("reply")
+    onYChanged: if(reply.visible) bridge.place("reply")
+    Shortcut {sequence:"Ctrl+,";onActivated:dock.openTab(0)}
+    Shortcut {sequence:"Ctrl+Q";onActivated:bridge.action("quit")}
+    Shortcut {sequence:"Escape";onActivated:bridge.action("stop")}
+    Frost {
+        id: shell; anchors.fill:parent
+        light:dock.light; glass:dock.glass
+        shine:dock.cursorX;glow:dock.highlight
+    }
+    HoverHandler {
+        id:hover
+        blocking:false
+        onPointChanged:{
+            dock.cursorX=Math.max(.01,Math.min(.99,point.position.x/dock.width))
+        }
+        onHoveredChanged:if(!hovered)bridge.tilt(0,0)
+    }
+    onCursorXChanged: if (glass && (hover.hovered||demo)) bridge.tilt((cursorX-.5)*28,2.4)
+    MouseArea {
+        anchors.fill:parent
+        cursorShape:Qt.OpenHandCursor
+        onPressed:bridge.drag("dock")
+    }
+    RowLayout {
+        anchors.fill:parent; anchors.leftMargin:9; anchors.rightMargin:12
+        spacing:3
+        Glyph {
+            name:"grip"; ink:dock.muted;stroke:3.4
+            Layout.preferredWidth:15; Layout.preferredHeight:15
+            opacity:.78
+        }
+        AbstractButton {
+            id: mic
+            objectName:"mic"
+            Layout.preferredWidth:46;Layout.preferredHeight:46
+            hoverEnabled:true
+            Accessible.name:dock.live?dock.t("暂停语音","Pause voice"):dock.t("开启语音","Start voice")
+            ToolTip.text:Accessible.name;ToolTip.visible:hovered;ToolTip.delay:480
+            onClicked: bridge.action("mic")
+            padding:0
+            scale:down?.88:hovered?1.06:1
+            Behavior on scale{ NumberAnimation{duration:155;easing.type:Easing.OutCubic} }
+            HoverHandler{cursorShape:Qt.PointingHandCursor}
+            background:Rectangle {
+                radius:width/2
+                border.width:1;border.color:mic.activeFocus?"#fcffff":"#9df3faff"
+                gradient:Gradient {
+                    GradientStop {position:0;color:dock.live?"#58f5c2":"#79e9ff";Behavior on color{ColorAnimation{duration:220}}}
+                    GradientStop {position:.55;color:dock.live?"#08a6b0":"#347afa";Behavior on color{ColorAnimation{duration:220}}}
+                    GradientStop {position:1;color:dock.live?"#0953a8":"#5542cf";Behavior on color{ColorAnimation{duration:220}}}
+                }
+                Rectangle {anchors.fill:parent; anchors.margins:3;radius:width/2;color:"transparent";border.color:"#52f4ffff"}
+            }
+            contentItem: Item {
+                Glyph {
+                    anchors.centerIn:parent;name:"mic";width:23;height:23;stroke:2
+                    opacity:dock.live?0:1
+                    Behavior on opacity {NumberAnimation{duration:160}}
+                }
+                Row {
+                    spacing:2.6;anchors.centerIn:parent;opacity:dock.live?1:0
+                    Behavior on opacity {NumberAnimation{duration:160}}
+                    Repeater {
+                        model:5
+                        Rectangle{
+                            id: waveBar
+                            required property int index
+                            width:2.55;height:[10,18,25,16,11][index];radius:1.26
+                            color:"white";anchors.verticalCenter:parent.verticalCenter
+                            SequentialAnimation on scale {
+                                running:dock.live && dock.visible
+                                loops:Animation.Infinite
+                                ScaleAnimator {from:.38;to:1;duration:(dock.hearing?145:440)+waveBar.index*27; easing.type:Easing.InOutSine}
+                                ScaleAnimator {from:1;to:.38;duration:(dock.hearing?170:360)+(5-waveBar.index)*18; easing.type:Easing.InOutSine}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Item {
+            Layout.fillWidth:true;Layout.fillHeight:true;Layout.leftMargin:10;Layout.rightMargin:5
+            TextInput {
+                id:entry
+                objectName:"command"
+                width:parent.width;anchors.verticalCenter:parent.verticalCenter
+                verticalAlignment:TextInput.AlignVCenter
+                font.family:dock.family;font.pixelSize:15;font.hintingPreference:Font.PreferNoHinting
+                color:dock.fg;clip:true
+                selectionColor:"#446aff";selectedTextColor:"white"
+                selectByMouse:true
+                onAccepted:if(!dock.busy)dock.attempt()
+            }
+            Text {
+                visible:!entry.displayText.length && !entry.preeditText.length
+                anchors.fill:parent;verticalAlignment:Text.AlignVCenter
+                font:entry.font;color:dock.busy||dock.live?dock.accent:dock.sub
+                elide:Text.ElideRight;textFormat:Text.PlainText
+                text:dock.pending?dock.t("正在启动本地服务…","Starting local service…"):
+                     dock.busy?(dock.phase || dock.t("正在执行任务…","Working…")):
+                     dock.hearing?dock.t("正在听…","Listening…"):
+                     dock.live?dock.t("语音已开启，随时可以打断","Listening · interrupt anytime"):
+                     dock.t("输入指令，或点击麦克风说话","Type a request or tap the mic")
+                MouseArea {anchors.fill:parent; cursorShape:Qt.IBeamCursor;onClicked:entry.forceActiveFocus()}
+            }
+            Rectangle {
+                anchors.bottom:parent.bottom;anchors.bottomMargin:12
+                width:parent.width;height:1; opacity:entry.activeFocus?.62:0
+                color:dock.accent
+                Behavior on opacity {NumberAnimation{duration:190}}
+            }
+            Item {
+                anchors.bottom:parent.bottom;anchors.bottomMargin:6;width:parent.width;height:2;clip:true;visible:dock.busy
+                Rectangle{
+                    width:parent.width*.38;height:2
+                    gradient:Gradient {
+                        orientation: Gradient.Horizontal
+                        GradientStop{position:0;color:"transparent"}
+                        GradientStop{position:.52;color:dock.accent}
+                        GradientStop{position:1;color:"transparent"}
+                    }
+                    XAnimator on x { from:-100; to:375;duration:1250;loops:Animation.Infinite;running:dock.busy && dock.visible }
+                }
+            }
+        }
+        Tool {
+            id:sendButton;objectName:"send"
+            visible:dock.busy || entry.text.trim().length>0; glyph:dock.busy?"stop":"send"
+            tip:dock.busy?dock.t("停止任务 · Esc","Stop · Esc"):dock.t("发送 · Enter","Send · Enter")
+            ink:"white";tinted:true;fill:dock.busy?"#e54c61":"#276deb"
+            background:Rectangle{radius:width/2;color:sendButton.fill}
+            onClicked:dock.attempt()
+        }
+        Rectangle {Layout.preferredHeight:23;Layout.preferredWidth:1;Layout.leftMargin:5;Layout.rightMargin:6;color:dock.light?"#30081530":"#42b2caef"}
+        Tool {glyph:"clear";tip:dock.t("清除标注","Clear annotations");ink:dock.sub; onClicked:bridge.action("clear")}
+        Tool {glyph:"history";tip:dock.t("任务记录","History");ink:dock.sub; onClicked:dock.openTab(4)}
+        Tool {glyph:"sliders";tip:dock.t("设置 · Ctrl+,","Settings · Ctrl+,");ink:dock.fg; onClicked:dock.openTab(0)}
+        Rectangle {Layout.preferredHeight:21;Layout.preferredWidth:1;Layout.leftMargin:2;Layout.rightMargin:2;color:dock.light?"#30081530":"#42b2caef"}
+        Tool {objectName:"hideButton";glyph:"hide";size:20;ink:dock.fg
+              tip:dock.t("隐藏到托盘并暂停","Hide and pause")+(dock.hotkey?" · "+dock.hotkey:"")
+              onClicked:bridge.action("hide")}
+        Tool {objectName:"quitButton";glyph:"close";tip:dock.t("退出程序 · Ctrl+Q","Quit · Ctrl+Q")
+              ink:hovered?"#ff8e98":dock.fg;size:20;onClicked:bridge.action("quit")}
+    }
+    Panel { id:panel; ui:dock;transientParent:null }
+    Marks { id:annotations; ui:dock;transientParent:null }
+    Pointer { id:marks; ui:dock;viewport:annotations;transientParent:null }
+    Window {
+        id:reply; objectName:"reply"; title:"MiniSkydive"
+        flags:Qt.Tool|Qt.FramelessWindowHint|Qt.WindowStaysOnTopHint|Qt.NoDropShadowWindowHint|Qt.WindowDoesNotAcceptFocus
+        transientParent:null
+        color:"transparent";width:Math.min(dock.cfg.route_replies_to_captions ? 550:440,dock.width)
+        height:Math.min(202,Math.max(58,replyTxt.contentHeight+34))
+        function showMessage(txt){
+            replyTxt.text=txt
+            bridge.place("reply")
+            if(!visible){show();fade.restart()}
+            expire.restart()
+        }
+        onHeightChanged:if(visible)bridge.place("reply")
+        Timer {id:expire; interval:Math.min(30000,7500+replyTxt.text.length*55);onTriggered:if(!replyHover.hovered)reply.hide();else restart()}
+        HoverHandler {id:replyHover}
+        Frost {
+            anchors.fill:parent; radius:17; light:dock.light;glass:dock.glass; sheet:true
+            NumberAnimation on opacity {id:fade;from:.08;to:1;duration:150;running:false}
+            Flickable {
+                x:18;y:14;width:parent.width-100;height:parent.height-28
+                contentHeight:replyTxt.contentHeight;clip:true
+                boundsBehavior:Flickable.StopAtBounds
+                ScrollBar.vertical: ScrollBar{}
+                Text {id:replyTxt; width:parent.width; font.family:dock.family; font.pixelSize:15;color:dock.fg
+                    textFormat:Text.PlainText;wrapMode:Text.Wrap;lineHeight:1.22; onTextChanged:parent.parent.contentY=0}
+            }
+            Row {anchors.right:parent.right;anchors.top:parent.top;anchors.margins:10
+                Tool {glyph:"copy";ink:dock.sub;size:16;tip:dock.t("复制","Copy");onClicked:bridge.clipboard(replyTxt.text)}
+                Tool {glyph:"close";ink:dock.sub;size:16;tip:dock.t("关闭","Close");onClicked:reply.hide()}
+            }
+        }
+    }
+}
