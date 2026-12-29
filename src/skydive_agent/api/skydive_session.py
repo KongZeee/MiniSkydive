@@ -1032,7 +1032,7 @@ class SkydiveAppSession:
                 if verb != "noop":
                     await self.set_label("Working", detail="Action")
             elif ev.type == "reflection.started":
-                await self.set_label("Working", detail="Planning")
+                await self.set_label("Working", detail="Verifying" if ev.data.get("verifying") else "Planning")
             elif ev.type == "history.recalling":
                 await self.set_label("Working", detail="Search")
             elif ev.type == "history.recalled":
@@ -1083,7 +1083,7 @@ class SkydiveAppSession:
                 }
                 mapped_outcome = outcome_map.get(status, status)
                 await self._close_active_tasks(
-                    "done" if status == "completed" else "stopped",
+                    "done" if status in ("completed", "completed_unverified") else "stopped",
                     outcome=mapped_outcome,
                     reason=status,
                 )

@@ -10,6 +10,7 @@ import asyncio
 import inspect
 import io
 import math
+import re
 import time
 from typing import Any, Awaitable, Callable
 
@@ -48,6 +49,13 @@ _EARLY_PARTIAL_SAFE_VERBS = _OVERLAY_VERBS | frozenset({
 _FAST_OUTPUT = (
     "Emit exactly one GUI command, or stream the full sequence of screen overlay lines followed by done, "
     'or reply with `say "..."` + `done` (never output `noop` to a direct user request). No thinking or prose.'
+)
+# A timed instruction is not a request to wait for a GUI transition.
+_TIMED_GOAL = re.compile(
+    r"等|秒|分钟|小时|计时|定时|延时|停留|暂停|倒数|倒计时|稍后|片刻|"
+    r"\b(?:wait|pause|sleep|delay|timer|countdown|seconds?|minutes?|hours?)\b|"
+    r"\d\s*(?:ms|s|sec|min|m|h)\b|\d[:：]\d",
+    re.IGNORECASE,
 )
 
 
@@ -917,6 +925,56 @@ class SkyDiveRuntime:
         except Exception:
             return 1.0
 
+    async def _wait_for_settled_change(self, before: ScreenFrame, single: Callable[[], bool]) -> ScreenFrame | None:
+        """Race an interrupt against a short, bounded observation of a paused Windows desktop.
+
+        Only the final confirmed frame is committed by the caller. The outer wait deadline
+        still applies if the display stays unchanged, capture fails or animation continues.
+        """
+        async def observe() -> ScreenFrame | None:
+            previous = None
+            for _ in range(4):
+                await asyncio.sleep(0.16)
+                if not single() or not self._pull_after_wait() or not self._resume_event.is_set():
+                    return None
+                requested = time.time()
+                candidate = self._fresh_frame_provider(self._frame_seq + 1)
+                if inspect.isawaitable(candidate):
+                    candidate = await candidate
+                if (
+                    candidate is None
+                    or candidate.ts <= requested
+                    or candidate.display_id != before.display_id
+                    or candidate.display_bounds != before.display_bounds
+                    or (candidate.width, candidate.height) != (before.width, before.height)
+                ):
+                    return None
+                if previous is not None:
+                    motion = await asyncio.to_thread(self._visual_diff_ratio, previous.jpeg_bytes, candidate.jpeg_bytes)
+                    if motion < 0.003:
+                        return candidate
+                changed = await asyncio.to_thread(self._visual_diff_ratio, before.jpeg_bytes, candidate.jpeg_bytes)
+                previous = candidate if changed >= 0.04 else None
+            return None
+
+        interrupt = asyncio.create_task(self._live_stream_event.wait())
+        probe = asyncio.create_task(observe())
+        try:
+            await asyncio.wait((interrupt, probe), return_when=asyncio.FIRST_COMPLETED)
+            if not interrupt.done():
+                try:
+                    settled = probe.result()
+                except Exception:
+                    settled = None  # A capture failure is never a reason to shorten a wait.
+                if settled is not None:
+                    return settled
+            await interrupt
+            return None
+        finally:
+            interrupt.cancel()
+            probe.cancel()
+            await asyncio.gather(interrupt, probe, return_exceptions=True)
+
     # ------------------------------------------------------------ core loop
     async def _run_goal(
         self,
@@ -1013,6 +1071,8 @@ class SkyDiveRuntime:
         acted_any = (not proactive_watch) and (not early_partial)
         track_wait = self.track_action_wait and not proactive_watch and not early_partial
         waiting_since: float | None = None
+        action_succeeded = action_failed = False
+        after_transition = False
 
         def _detect_cycle(sigs: list[str]) -> int:
             """Return cycle length (1, 2, or 3) if recent actions are repeating/oscillating, else 0."""
@@ -1242,8 +1302,11 @@ class SkyDiveRuntime:
                 raw_chunks: list[str] = []
                 step_results: list[ActionResult] = []
                 cmd_queue: asyncio.Queue[ActionCommand | None] = asyncio.Queue()
+                stream_finished = False
+                settled_frame = None
 
                 async def executor_worker() -> None:
+                    nonlocal settled_frame
                     while True:
                         cmd = await cmd_queue.get()
                         if cmd is None:
@@ -1276,7 +1339,23 @@ class SkyDiveRuntime:
                                 if not self._live_stream_frames and not self._live_stream_notes:
                                     self._live_stream_event.clear()
                                     try:
-                                        await asyncio.wait_for(self._live_stream_event.wait(), timeout=wait_ms / 1000.0)
+                                        if (
+                                            wait_ms >= 700 and after_transition and not step_results
+                                            and source == "text" and not _TIMED_GOAL.search(goal)
+                                            and self._latest_frame is not None and self._fresh_frame_provider is not None
+                                            and self._pull_after_wait is not None and self._pull_after_wait()
+                                        ):
+                                            # After parsing ends only the sentinel can follow this wait.
+                                            # Never speed through a delay in a streamed sequence of actions.
+                                            settled_frame = await asyncio.wait_for(
+                                                self._wait_for_settled_change(
+                                                    self._latest_frame,
+                                                    lambda: stream_finished and cmd_queue.qsize() == 1,
+                                                ),
+                                                timeout=wait_ms / 1000.0,
+                                            )
+                                        else:
+                                            await asyncio.wait_for(self._live_stream_event.wait(), timeout=wait_ms / 1000.0)
                                     except TimeoutError:
                                         pass
                                     # If woken by visual motion (not speech), allow up to 180ms coalesce to capture trajectory frames
@@ -1332,6 +1411,7 @@ class SkyDiveRuntime:
                             for cmd in parser.flush():
                                 cmd_queue.put_nowait(cmd)
                     cmd_queue.put_nowait(None)
+                    stream_finished = True
                     await worker
                 except BaseException as exc:
                     worker.cancel()
@@ -1427,6 +1507,9 @@ class SkyDiveRuntime:
                 had_overlay = any(r.command.verb in _OVERLAY_VERBS for r in step_results)
                 any_overlay_executed_in_task |= had_overlay
                 is_pure_wait = bool(step_results) and all(r.command.verb == "wait" for r in step_results)
+                after_transition = bool(step_results) and step_results[-1].ok and step_results[-1].command.verb in (
+                    "open_app", "open_url", "click", "double_click", "hotkey", "press",
+                )
                 fast_escalated = any(r.command.verb == "escalate" for r in step_results)
                 if had_gui_action:
                     any_gui_executed_in_task = True
@@ -1445,7 +1528,9 @@ class SkyDiveRuntime:
                         and self._pull_after_wait is not None
                         and self._pull_after_wait()
                     )
-                    if is_pure_wait and not refresh_wait:
+                    if refresh_wait and settled_frame is not None:
+                        post_frame = self._store_captured_frame(settled_frame, f"after_step_{step}")
+                    elif is_pure_wait and not refresh_wait:
                         post_frame = self._capture_if_enabled(f"after_step_{step}")
                     else:
                         post_frame, post_frame_fresh = await self._capture_post_action_frame(
@@ -1466,6 +1551,10 @@ class SkyDiveRuntime:
                         coord_space=self.cfg.agent.coord_space,
                     )
                 burst_action_results.extend(step_results)
+                action_failed |= any(not r.ok or bool(r.error) for r in step_results)
+                action_succeeded |= any(
+                    r.ok and r.command.verb not in ("wait", "noop", "escalate", "done") for r in step_results
+                )
 
                 step_signature = "|".join(r.command.raw.strip().lower() for r in step_results)
                 if is_pure_wait:
@@ -1664,20 +1753,39 @@ class SkyDiveRuntime:
 
                 think_recorder = asyncio.create_task(_record_frames_during_think())
                 try:
-                    await self._emit("reflection.started", step=step)
-                    report = await self.reflector.evaluate(
-                        coord_space=self.cfg.agent.coord_space,
-                        goal=goal,
-                        step=step,
-                        action_results=burst_action_results,
-                        memory=self.memory,
-                        post_action_frame=post_frame,
-                        history_path=str(self.history.history_path),
-                        loop_note=loop_note,
-                        frame_warning=post_action_stale_note,
-                        history_bounds=self.history.time_bounds(),
-                        session_index=self.history.session_index(),
+                    checking_result = bool(
+                        track_wait and action_succeeded and not action_failed
+                        and step_results and step_results[-1].command.verb == "done"
                     )
+                    await self._emit("reflection.started", step=step, verifying=checking_result)
+                    try:
+                        report = await self.reflector.evaluate(
+                            coord_space=self.cfg.agent.coord_space,
+                            goal=goal,
+                            step=step,
+                            action_results=burst_action_results,
+                            memory=self.memory,
+                            post_action_frame=post_frame,
+                            history_path=str(self.history.history_path),
+                            loop_note=loop_note,
+                            frame_warning=post_action_stale_note,
+                            history_bounds=self.history.time_bounds(),
+                            session_index=self.history.session_index(),
+                        )
+                    except (TimeoutError, httpx.HTTPError, RuntimeError, ValueError) as exc:
+                        # A verifier outage does not undo successful input. Never replay the burst.
+                        if not track_wait or action_failed or not action_succeeded:
+                            raise
+                        if isinstance(exc, RuntimeError) and not str(exc).startswith("Reflection LLM HTTP"):
+                            raise
+                        final_status = "completed_unverified" if checking_result else "unverified"
+                        print(f"[VERIFY] {final_status} ({type(exc).__name__})", flush=True)
+                        all_steps.append({
+                            "step": step, "fast_ttft_ms": ttft_ms, "fast_usage": fast_usage,
+                            "actions": [r.to_dict() for r in step_results], "reflection": None,
+                            "verification_error": type(exc).__name__,
+                        })
+                        break
                     burst_action_results = []
                     burst_steps = 0
                     recent_signatures.clear()

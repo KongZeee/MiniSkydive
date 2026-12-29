@@ -34,9 +34,12 @@ Window {
     function phaseText() {
         if (pending) return t("正在启动本地服务…","Starting local service…")
         if (phase==="Local") return t("正在切换应用…","Switching apps…")
+        if (phase==="LocalVision") return t("正在本机识别窗口文字…","Reading the window locally…")
+        if (phase==="LocalAction") return t("正在本机操作并核对结果…","Acting and verifying locally…")
         if (phase==="Waiting") return elapsed>=10 ? t("模型响应较慢…","Still waiting…") :
                                                    t("等待模型回复…","Waiting for model…")
         if (phase==="Planning") return t("正在规划…","Planning…")
+        if (phase==="Verifying") return t("操作已执行，正在复核…","Actions ran. Verifying…")
         if (phase==="Tool") return t("正在使用工具…","Using a tool…")
         if (phase==="Search") return t("正在检索…","Searching…")
         return t("正在执行任务…","Working…")
@@ -110,6 +113,10 @@ Window {
                 if (!dock.taskBusy) dock.phase=""
                 if (dock.taskBusy) reply.hide()
                 if (dock.visible && (v.state==="timeout" || v.state==="failed")) reply.showFailure(v)
+                if (dock.visible && v.state==="unverified")
+                    dock.note(dock.t("已执行部分操作，复核未完成。请确认当前结果。","Some actions ran. Verification was unavailable. Check the result."))
+                if (dock.visible && v.state==="completed_unverified" && !reply.visible)
+                    dock.note(dock.t("操作已执行，未能完成复核。","Actions ran. Verification was unavailable."))
                 break
             case "panel":dock.openTab(v);break
             case "ink":

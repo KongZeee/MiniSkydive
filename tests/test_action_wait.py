@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from dataclasses import replace
 
 import httpx
 import pytest
@@ -17,10 +18,10 @@ from skydive_agent.types import ScreenFrame
 
 
 class Model:
-    last_usage = {}
     last_ttft_ms = None
 
     def __init__(self, mode):
+        self.last_usage = {}
         self.mode = mode
         self.entered = asyncio.Event()
 
@@ -39,11 +40,14 @@ class Model:
             raise httpx.ReadTimeout("")
         # Simulate the rest of the stream taking longer than the first token budget.
         await asyncio.sleep(0.15)
-        yield 'done "ok"\n'
+        if self.mode != "no_done":
+            yield 'done "ok"\n'
 
     async def reflect_low_thinking(self, messages):
         if self.mode == "planning":
             await asyncio.Event().wait()
+        if self.mode in ("unavailable", "no_done", "failure"):
+            raise RuntimeError("Reflection LLM HTTP 500: unavailable")
         return LLMCallResult(content='{"task_completed":true,"should_continue":false,"next_action_plan":""}')
 
 
@@ -58,6 +62,13 @@ async def run_task(tmp_path, mode, enabled=True, cancel=False):
     base = SkyDiveRuntime(cfg, llm=model, asr=MockASR())
     session = SkydiveAppSession(None, base)
     session.runtime.executor = DryRunExecutor()
+    if mode == "failure":
+        execute = session.runtime.executor.execute
+
+        async def failing(cmd, frame):
+            return replace(await execute(cmd, frame), ok=False, error="rejected")
+
+        session.runtime.executor.execute = failing
     session.latest_app_frame = ScreenFrame(_make_synthetic_screen(), 896, 560)
     events = []
 
@@ -104,10 +115,19 @@ def test_action_deadline_ends_at_first_content(tmp_path):
     assert phases[phases.index("Waiting") + 1] == "Action"
 
 
-def test_no_replay_after_action_during_planning(tmp_path):
-    row, phases = asyncio.run(run_task(tmp_path, "planning"))
-    assert "Planning" in phases
-    assert row["failure"] == "timeout" and not row["retryable"]
+@pytest.mark.parametrize("mode", ["planning", "unavailable", "no_done"])
+def test_verification_outage_keeps_action_status(tmp_path, mode):
+    row, phases = asyncio.run(run_task(tmp_path, mode))
+    assert ("Planning" if mode == "no_done" else "Verifying") in phases
+    assert row["outcome"] == ("unverified" if mode == "no_done" else "completed_unverified")
+    assert row["state"] == ("stopped" if mode == "no_done" else "done")
+    assert "failure" not in row and not row.get("retryable")
+
+
+def test_failed_action_and_verifier_outage_still_reports_error(tmp_path):
+    row, _ = asyncio.run(run_task(tmp_path, "failure"))
+    assert row["outcome"] == "error"
+    assert not row.get("retryable")
 
 
 def test_stop_during_wait_is_not_a_timeout(tmp_path):

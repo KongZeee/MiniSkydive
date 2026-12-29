@@ -41,6 +41,7 @@ from PySide6.QtQuick import QQuickWindow
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 import local_apps
+import local_tasks
 import transport
 from glass import Glass, RimProvider
 from shortcuts import ToggleShortcut, offset_for_original
@@ -182,7 +183,7 @@ class Bridge(QObject):
             self.tasks[0]["retryable"] = False
             self.changed.emit("history", self.tasks)
 
-    def open_local(self, text, command):
+    def open_local(self, text, command=None, plan=None):
         started = time.perf_counter_ns()
         key = f"local/{started}"
         cancel = threading.Event()
@@ -191,21 +192,30 @@ class Bridge(QObject):
             self.client.tts_player.stop()
         self.process("task", dict(rowkey=key, state="active", title=text))
         self.changed.emit("status", ["Working", "Local"])
+        zh = self.config["zh"]
+
+        def progress(phase):
+            if not cancel.is_set():
+                self.incoming.emit("local_progress", (key, phase))
 
         def execute():
+            output = ""
             try:
-                result = local_apps.run(command, cancel)
+                if plan:
+                    result, output = local_tasks.run(plan, cancel, progress, zh)
+                else:
+                    result = local_apps.run(command, cancel)
             except Exception as exc:
                 log.warning("Local app command: %s", type(exc).__name__)
-                result = "error"
+                result = "unverified" if plan else "error"
             elapsed = round((time.perf_counter_ns() - started) / 1e6)
             if not cancel.is_set():
-                self.incoming.emit("local_result", (key, result, elapsed))
+                self.incoming.emit("local_result", (key, result, elapsed, output))
 
         threading.Thread(target=execute, name="Quick app command", daemon=True).start()
         return True
 
-    def local_result(self, key, result, elapsed):
+    def local_result(self, key, result, elapsed, output=""):
         if not self.local_job or self.local_job[0] != key:
             return
         self.local_job = None
@@ -213,11 +223,14 @@ class Bridge(QObject):
         if result == "done":
             note = f"本机 · {elapsed} 毫秒" if zh else f"Local · {elapsed} ms"
             self.process("task", dict(rowkey=key, state="done", note=note))
+            if output:
+                self.process("say", output)
             return
         messages = {
             "missing": ("未找到对应的应用，请检查开始菜单。", "No matching app in the Start menu."),
             "not_running": ("没有可以切换的窗口。", "No open window to switch to."),
             "unconfirmed": ("未确认目标窗口已在前台，请查看任务栏。", "Could not confirm focus. Check the taskbar."),
+            "unverified": ("无法确认窗口或控件状态，已停止后续步骤。", "Could not verify the window or control. Stopped here."),
             "error": ("本机操作未完成，请检查应用。", "Local action failed. Check the app."),
         }
         note = messages.get(result, messages["error"])[0 if zh else 1]
@@ -237,9 +250,11 @@ class Bridge(QObject):
             and self.config.get("device_target") == "windows"
             and self.config.get("local_app_commands") is True
             and not any(row["state"] == "active" for row in self.tasks)
-            and (command := local_apps.match(text))
         ):
-            return self.open_local(text, command)
+            if command := local_apps.match(text):
+                return self.open_local(text, command)
+            if self.config.get("local_workflows") is True and (plan := local_tasks.parse(text)):
+                return self.open_local(text, plan=plan)
         if not self.config.get("model") or self.config["model"] == "your-vision-model":
             self.action("settings")
             self.changed.emit(
@@ -281,6 +296,10 @@ class Bridge(QObject):
     @Slot(str, object)
     def process(self, kind, data):
         if self.closed:
+            return
+        if kind == "local_progress":
+            if self.local_job and self.local_job[0] == data[0]:
+                self.changed.emit("status", ["Working", data[1]])
             return
         if kind == "local_result":
             self.local_result(*data)
@@ -328,6 +347,9 @@ class Bridge(QObject):
                 del self.tasks[40:]
             row["title"] = str(data.get("title") or data.get("goal") or row["title"])
             row["state"] = str(data.get("state") or row["state"])
+            if data.get("outcome") in ("completed_unverified", "unverified"):
+                row["state"] = data["outcome"]
+                row["retryable"] = False
             if data.get("outcome") == "error":
                 row["state"] = "timeout" if data.get("failure") == "timeout" else "failed"
                 row["waitSeconds"] = round(data["wait_s"]) if "wait_s" in data else -1

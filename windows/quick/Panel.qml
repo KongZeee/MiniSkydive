@@ -63,6 +63,7 @@ Window {
         quality.value=v.capture_jpeg_quality
         cursorSwitch.checked=v.virtual_cursor
         localApps.checked=v.local_app_commands
+        localWorkflows.checked=v.local_workflows
         captions.checked=v.route_replies_to_captions
         theme.selected=index(themes,v.theme)
         language.selected=index(langList,v.ui_language)
@@ -79,6 +80,7 @@ Window {
             capture_max_edge:Math.round(edgeSize.value),capture_jpeg_quality:Math.round(quality.value),
             virtual_cursor:cursorSwitch.checked,route_replies_to_captions:captions.checked,
             local_app_commands:localApps.checked,
+            local_workflows:localWorkflows.checked,
             theme:themes[theme.selected],ui_language:langList[language.selected]
         }
         if (protocol.selected===0 && !rec.url.match(/^https?:\/\/./)){
@@ -329,6 +331,8 @@ Window {
                     Rail {id:device;options:["Windows","Android · ADB"]}
                     Toggle{id:localApps;visible:!device.selected;text:panel.t("在本机打开或切换常用应用","Open or switch supported apps locally")}
                     Foot{visible:localApps.checked && !device.selected;text:panel.t("语音暂停时，输入「打开微信」等单条指令可直接执行，无需模型。","When voice is paused, typed commands like “Open Calculator” run without a model.")}
+                    Toggle{id:localWorkflows;visible:localApps.checked && !device.selected;text:panel.t("在本机识别窗口文字并执行多步指令","Read windows and run multi-step commands locally")}
+                    Foot{visible:localWorkflows.visible && localWorkflows.checked;text:panel.t("试试「打开计算器，计算12×7」或「打开记事本，读取窗口文字」。仅匹配完整指令，搜索只填空白搜索框。","Try “打开计算器，计算12×7”. Only complete Chinese commands match. Search fills an empty search box.")}
                     Head{visible:!device.selected;text:panel.t("显示器","Display")}
                     Rail {id:display;visible:!device.selected;options:panel.screens.map(function(s){return s==="auto"?panel.t("自动跟随","Auto"):"#"+s})}
                     Head {text:panel.t("截图长边","Capture size")+"     "+Math.round(edgeSize.value)+" px"}
@@ -388,8 +392,10 @@ Window {
                                 RowLayout {
                                     Txt{
                                         text:task.modelData.time+"     "+(panel.ui.cn?
-                                             ({active:"执行中",done:"已完成",stopped:"已停止",failed:"失败",timeout:"响应超时"})[task.modelData.state]||task.modelData.state:
-                                             task.modelData.state)+(task.modelData.waitSeconds>=0 ? "  ·  "+task.modelData.waitSeconds+panel.t(" 秒"," s") : "")
+                                             ({active:"执行中",done:"已完成",stopped:"已停止",failed:"失败",timeout:"响应超时",
+                                               completed_unverified:"已执行 · 未复核",unverified:"结果待确认"})[task.modelData.state]||task.modelData.state:
+                                             ({completed_unverified:"Executed · not verified",unverified:"Check result"})[task.modelData.state]||task.modelData.state)
+                                             +(task.modelData.waitSeconds>=0 ? "  ·  "+task.modelData.waitSeconds+panel.t(" 秒"," s") : "")
                                         color:panel.accent;font.pixelSize:12;Layout.fillWidth:true
                                     }
                                     RetryButton {
