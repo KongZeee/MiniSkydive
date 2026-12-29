@@ -62,6 +62,7 @@ class SkyDiveRuntime:
         history: HistoryStore | None = None,
         frame_provider: Callable[[int], ScreenFrame] | None = None,
         fresh_frame_provider: Callable[[int], ScreenFrame | Awaitable[ScreenFrame] | None] | None = None,
+        pull_after_wait: Callable[[], bool] | None = None,
     ):
         self.cfg = cfg or AppConfig()
         self.track_action_wait = False  # Opt in per session, never on the shared HTTP client.
@@ -90,6 +91,7 @@ class SkyDiveRuntime:
         self.reflector = PostActionReflector(self.llm)
         self._frame_provider = frame_provider
         self._fresh_frame_provider = fresh_frame_provider
+        self._pull_after_wait = pull_after_wait
 
         self._latest_frame: ScreenFrame | None = None
         self._initial_frame_recorded: bool = False
@@ -1434,14 +1436,23 @@ class SkyDiveRuntime:
                 post_frame: ScreenFrame | None = None
                 post_frame_fresh = True
                 if had_gui_action and not (is_pure_wait and self._live_stream_frames):
-                    if is_pure_wait:
+                    # With passive capture paused the cached frame may still predate the wait.
+                    # Preserve immediate speech wakeups and the queued live-motion path above.
+                    refresh_wait = (
+                        is_pure_wait
+                        and source == "text"
+                        and not self._live_speech_event.is_set()
+                        and self._pull_after_wait is not None
+                        and self._pull_after_wait()
+                    )
+                    if is_pure_wait and not refresh_wait:
                         post_frame = self._capture_if_enabled(f"after_step_{step}")
                     else:
                         post_frame, post_frame_fresh = await self._capture_post_action_frame(
                             f"after_step_{step}",
                             fresh_after=time.time(),
                         )
-                if had_gui_action and not is_pure_wait and not post_frame_fresh:
+                if had_gui_action and not post_frame_fresh:
                     post_action_stale_note = (
                         "IMPORTANT: the post-action screenshot above could NOT be confirmed as fresh "
                         "(screen stream lagged behind your last action). Do NOT blindly repeat a toggle action "

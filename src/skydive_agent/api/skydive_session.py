@@ -644,6 +644,7 @@ class SkydiveAppSession:
             ),
             frame_provider=self._provide_latest_frame,
             fresh_frame_provider=self._capture_fresh_frame,
+            pull_after_wait=self._should_pull_after_wait,
         )
         self.runtime.on_event(self._on_runtime_event)
 
@@ -835,6 +836,16 @@ class SkydiveAppSession:
         buf = BytesIO()
         im.save(buf, format="JPEG", quality=60)
         return ScreenFrame(jpeg_bytes=buf.getvalue(), width=896, height=560, seq=seq)
+
+    def _should_pull_after_wait(self) -> bool:
+        # Opt in only for Windows Quick while its passive screen stream is paused.
+        return (
+            self.runtime.track_action_wait
+            and "fresh_frame" in self.client_capabilities
+            and self._resolved_target() == "windows"
+            and not self.runtime.cfg.agent.dry_run
+            and not self.live_on
+        )
 
     async def _capture_fresh_frame(self, seq: int) -> ScreenFrame | None:
         """Request a pull-based fresh screenshot from the App or connected Android phone."""

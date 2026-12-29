@@ -62,6 +62,7 @@ Window {
         edgeSize.value=v.capture_max_edge
         quality.value=v.capture_jpeg_quality
         cursorSwitch.checked=v.virtual_cursor
+        localApps.checked=v.local_app_commands
         captions.checked=v.route_replies_to_captions
         theme.selected=index(themes,v.theme)
         language.selected=index(langList,v.ui_language)
@@ -77,6 +78,7 @@ Window {
             device_target:device.selected?"android":"windows", display_target:screens[display.selected],
             capture_max_edge:Math.round(edgeSize.value),capture_jpeg_quality:Math.round(quality.value),
             virtual_cursor:cursorSwitch.checked,route_replies_to_captions:captions.checked,
+            local_app_commands:localApps.checked,
             theme:themes[theme.selected],ui_language:langList[language.selected]
         }
         if (protocol.selected===0 && !rec.url.match(/^https?:\/\/./)){
@@ -325,6 +327,8 @@ Window {
                 Page {
                     Head{text:panel.t("操作设备","Control target")}
                     Rail {id:device;options:["Windows","Android · ADB"]}
+                    Toggle{id:localApps;visible:!device.selected;text:panel.t("在本机打开或切换常用应用","Open or switch supported apps locally")}
+                    Foot{visible:localApps.checked && !device.selected;text:panel.t("语音暂停时，输入「打开微信」等单条指令可直接执行，无需模型。","When voice is paused, typed commands like “Open Calculator” run without a model.")}
                     Head{visible:!device.selected;text:panel.t("显示器","Display")}
                     Rail {id:display;visible:!device.selected;options:panel.screens.map(function(s){return s==="auto"?panel.t("自动跟随","Auto"):"#"+s})}
                     Head {text:panel.t("截图长边","Capture size")+"     "+Math.round(edgeSize.value)+" px"}

@@ -37,6 +37,7 @@ def preferences():
         tts_endpoint=cfg.tts.endpoint,
         tts_model=cfg.tts.model,
         virtual_cursor=True,
+        local_app_commands=True,
         display_target="auto",
         device_target="windows",
         capture_max_edge=cfg.agent.watch_max_edge,

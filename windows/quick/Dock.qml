@@ -33,6 +33,7 @@ Window {
     }
     function phaseText() {
         if (pending) return t("正在启动本地服务…","Starting local service…")
+        if (phase==="Local") return t("正在切换应用…","Switching apps…")
         if (phase==="Waiting") return elapsed>=10 ? t("模型响应较慢…","Still waiting…") :
                                                    t("等待模型回复…","Waiting for model…")
         if (phase==="Planning") return t("正在规划…","Planning…")

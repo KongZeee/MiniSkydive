@@ -6,6 +6,7 @@ import logging
 import os
 import statistics
 import sys
+import threading
 import time
 import traceback
 from pathlib import Path
@@ -39,6 +40,7 @@ from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuick import QQuickWindow
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
+import local_apps
 import transport
 from glass import Glass, RimProvider
 from shortcuts import ToggleShortcut, offset_for_original
@@ -56,6 +58,7 @@ class Bridge(QObject):
         self.live = False
         self.client = None
         self.pending = None
+        self.local_job = None
         self.hidden = False
         self.tray = None
         self.shortcut = None
@@ -106,7 +109,12 @@ class Bridge(QObject):
             self.app.quit()
         elif kind == "stop":
             self.pending = None
-            if self.client:
+            if self.local_job:
+                key, cancel = self.local_job
+                cancel.set()
+                self.local_job = None
+                self.process("task", dict(rowkey=key, state="stopped"))
+            elif self.client:
                 self.client.stop()
             self.changed.emit("stop", True)
         elif kind == "mic":
@@ -174,12 +182,64 @@ class Bridge(QObject):
             self.tasks[0]["retryable"] = False
             self.changed.emit("history", self.tasks)
 
+    def open_local(self, text, command):
+        started = time.perf_counter_ns()
+        key = f"local/{started}"
+        cancel = threading.Event()
+        self.local_job = (key, cancel)
+        if self.client:
+            self.client.tts_player.stop()
+        self.process("task", dict(rowkey=key, state="active", title=text))
+        self.changed.emit("status", ["Working", "Local"])
+
+        def execute():
+            try:
+                result = local_apps.run(command, cancel)
+            except Exception as exc:
+                log.warning("Local app command: %s", type(exc).__name__)
+                result = "error"
+            elapsed = round((time.perf_counter_ns() - started) / 1e6)
+            if not cancel.is_set():
+                self.incoming.emit("local_result", (key, result, elapsed))
+
+        threading.Thread(target=execute, name="Quick app command", daemon=True).start()
+        return True
+
+    def local_result(self, key, result, elapsed):
+        if not self.local_job or self.local_job[0] != key:
+            return
+        self.local_job = None
+        zh = self.config["zh"]
+        if result == "done":
+            note = f"本机 · {elapsed} 毫秒" if zh else f"Local · {elapsed} ms"
+            self.process("task", dict(rowkey=key, state="done", note=note))
+            return
+        messages = {
+            "missing": ("未找到对应的应用，请检查开始菜单。", "No matching app in the Start menu."),
+            "not_running": ("没有可以切换的窗口。", "No open window to switch to."),
+            "unconfirmed": ("未确认目标窗口已在前台，请查看任务栏。", "Could not confirm focus. Check the taskbar."),
+            "error": ("本机操作未完成，请检查应用。", "Local action failed. Check the app."),
+        }
+        note = messages.get(result, messages["error"])[0 if zh else 1]
+        self.process("task", dict(rowkey=key, state="stopped", note=note))
+        self.process("say", note)
+
     def request(self, kind, text):
         if TEST:
             self.changed.emit("say", "预览模式 · 已停用桌面操作")
             return False
-        if self.pending:
+        if self.pending or self.local_job:
             return False
+        if (
+            kind == "text"
+            and not self.hidden and not self.live
+            and not (self.client and self.client.live_on)
+            and self.config.get("device_target") == "windows"
+            and self.config.get("local_app_commands") is True
+            and not any(row["state"] == "active" for row in self.tasks)
+            and (command := local_apps.match(text))
+        ):
+            return self.open_local(text, command)
         if not self.config.get("model") or self.config["model"] == "your-vision-model":
             self.action("settings")
             self.changed.emit(
@@ -222,6 +282,9 @@ class Bridge(QObject):
     def process(self, kind, data):
         if self.closed:
             return
+        if kind == "local_result":
+            self.local_result(*data)
+            return
         if kind == "toggle_ui":
             self.action("toggle")
             return
@@ -235,7 +298,7 @@ class Bridge(QObject):
         if kind == "session_started":
             self.session = True
             for t in self.tasks:
-                if t["state"] == "active":
+                if t["state"] == "active" and not t["id"].startswith("local/"):
                     t["state"] = "stopped"
             self.changed.emit("history", self.tasks)
             QTimer.singleShot(10, self.retry_pending)
@@ -359,6 +422,8 @@ class Bridge(QObject):
         if self.closed:
             return
         self.closed = True
+        if self.local_job:
+            self.local_job[1].set()
         if self.tray:
             self.tray.hide()
         if self.shortcut:

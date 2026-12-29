@@ -45,6 +45,30 @@ def test_deepseek_official_reflection_respects_configured_effort(effort, thinkin
     assert payload.get("reasoning_effort") == sent
 
 
+def test_first_request_skips_only_deepseek_discovery():
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.path)
+        if request.url.path.endswith("/models"):
+            return httpx.Response(200, json={"data": [{"id": "test", "max_model_len": 4096}]})
+        if request.url.path.endswith("_dedup_health"):
+            return httpx.Response(200, json={"image_dedup": False})
+        return httpx.Response(200, text='data: {"choices":[{"delta":{"content":"done"}}]}\n\ndata: [DONE]\n\n')
+
+    async def run(url, expected_limit):
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            llm = UnifiedDualModeLLM(LLMConfig(base_url=url, model="test"), http_client=http)
+            assert await llm.detect_max_model_len() == expected_limit
+            assert [s async for s in llm.stream_fast_action([])] == ["done"]
+
+    asyncio.run(run("https://api.deepseek.com/v1", None))
+    assert calls == ["/v1/chat/completions"]
+    calls.clear()
+    asyncio.run(run("http://localhost:8000/v1", 4096))
+    assert calls == ["/v1/models", "/_dedup_health", "/v1/chat/completions"]
+
+
 def test_deepseek_official_api_skips_prefill():
     requests: list[httpx.Request] = []
 

@@ -24,6 +24,14 @@
 | 停止任务 | Esc 或红色停止按钮 |
 | 重试 | 超时提示或「任务记录」里的「重试」按钮 |
 
+### 本机快速打开应用
+
+在「设置 → 桌面控制」开启「在本机打开或切换常用应用」（默认开启）。操作设备为 Windows、语音暂停且当前没有任务时，输入「打开微信」「启动计算器」或「切换到 Chrome」可以直接执行。这个入口不启动模型服务、不截图，也不向模型提交指令。任务记录显示本机处理耗时。
+
+支持微信、飞书、QQ、钉钉、Chrome、Edge、Firefox、计算器、记事本、画图、系统设置和文件资源管理器。第三方应用依赖可识别的开始菜单快捷方式。优先切换已有窗口，「切换到」只查找已打开的窗口。程序会检查目标是否到达前台，无法确认时会提示检查，不会自动重复启动。
+
+只有完整匹配的单条文字指令走此入口。复合指令、其他应用和语音任务仍走原有流程，可能向配置的模型发送屏幕和指令。暂停语音时，Windows 文字任务执行等待指令后会按需重新获取画面，获取失败时会提醒模型不要盲目重复操作。
+
 ### 等待和重试
 
 悬浮条显示当前阶段和已用时间。等待模型 10 秒后，计时会变色。每一步等待首个正文片段的上限取自 `config.toml` 的 `[llm].timeout_s`，默认 60 秒。保活消息不会重置计时。开始收到正文后解除首字时限。每次规划请求也有独立的等待上限，多步任务可以持续更久。
@@ -39,6 +47,12 @@ Use the PowerShell commands above from the checkout root. The first command prep
 The microphone starts paused. Select a vision model and endpoint in Settings before submitting requests. A cloud provider can receive screen images and instructions. Both clients use the same settings file.
 
 Click **−** to stop the current task, pause voice input and hide to the tray. Click the tray icon to restore. **Ctrl+Alt+M** toggles visibility, with **Ctrl+Alt+F9** as a fallback. Click **×** on the bar to quit. The tray menu also offers Quit.
+
+### Local app commands
+
+With Windows selected, voice paused and no active task, try **Open Calculator** or **Switch to WeChat**. Direct commands reuse an existing window first. Switch-only commands never launch a missing app. History shows the local duration. Foreground verification can fail if Windows blocks focus changes. Quick reports the result without launching twice.
+
+The local path skips screen capture and model requests. Disable it under **Desktop → Open or switch supported apps locally**. Other requests, including compound instructions and speech, retain the standard model workflow. With passive capture paused, Quick pulls a fresh Windows frame after a typed task's wait step. The public DeepSeek API skips the initial proxy and vLLM metadata probes. Custom endpoints retain discovery.
 
 ### Waiting and retrying
 

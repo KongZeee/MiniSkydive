@@ -196,6 +196,7 @@ WINDOWS_APP_ALIASES: dict[str, str] = {
     "control panel": "control.exe",
     "控制面板": "control.exe",
     "wechat": "WeChat",
+    "weixin": "WeChat",
     "微信": "WeChat",
     "qq": "QQ",
     "feishu": "Feishu",
@@ -1097,6 +1098,8 @@ def _find_windows_shortcut(name: str) -> str | None:
         Path(os.environ.get("PROGRAMDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
         Path(os.environ.get("USERPROFILE", "")) / "Desktop",
     ]
+    # The Windows app can install as 微信.lnk -> Weixin.exe. Never confuse it with 企业微信.
+    wechat = {"微信", "wechat", "weixin"}
     best_partial: str | None = None
     for root in roots:
         if not str(root) or not root.is_dir():
@@ -1104,6 +1107,10 @@ def _find_windows_shortcut(name: str) -> str | None:
         try:
             for lnk in root.rglob("*.lnk"):
                 stem = lnk.stem.lower()
+                if target_low in wechat:
+                    if stem in wechat:
+                        return str(lnk)
+                    continue
                 if stem == target_low:
                     return str(lnk)
                 if best_partial is None and target_low in stem:

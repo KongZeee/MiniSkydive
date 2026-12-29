@@ -152,6 +152,10 @@ class UnifiedDualModeLLM:
         return b[:-3] if b.endswith("/v1") else b
 
     async def _ensure_dedup_probe(self) -> bool:
+        if self._is_deepseek_official():
+            # The custom image-dedup proxy endpoint does not exist on the public API.
+            self._dedup_enabled = False
+            return False
         if self._dedup_checked:
             return self._dedup_enabled
         self._dedup_checked = True
@@ -473,6 +477,10 @@ class UnifiedDualModeLLM:
 
     async def detect_max_model_len(self) -> int | None:
         """Query OpenAI-compatible `/v1/models` to read deployed server `max_model_len` (best-effort)."""
+        if self._is_deepseek_official():
+            # DeepSeek exposes context_window, not the vLLM extension read below.
+            # Keep the configured budget without an extra round trip on the first turn.
+            return None
         try:
             url = f"{self.cfg.base_url.rstrip('/')}/models"
             resp = await self._client.get(url, headers=self._headers(), timeout=3.0)
