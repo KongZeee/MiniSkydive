@@ -265,6 +265,29 @@ def test_verified_end_state_does_not_wait_for_another_token(tmp_path):
     asyncio.run(run())
 
 
+def test_verified_button_result_covers_only_the_exact_remaining_goal():
+    receipts = Receipts()
+    prefix = "勾选「自动折行」，在「项目代号」填入「SEA-62」"
+    tail = "点击「显示概览」并等待「预览就绪」"
+    goal = prefix + "，" + tail
+    assert direct_plan(goal) == []
+    for command in (["check", "自动折行", True], ["fill", "项目代号", "SEA-62"]):
+        receipts.accept(command, {"status": "verified", "sent": True})
+        assert not receipts.covered(goal)
+    receipts.accept(["press", "显示概览", "预览就绪"], {"status": "verified", "sent": True})
+    assert receipts.covered(goal)
+    assert not receipts.covered(tail)
+    assert not receipts.covered(goal + "，然后选择「导出」")
+    assert not receipts.covered(goal.replace("预览就绪", "已完成"))
+    assert not receipts.covered(goal.replace("SEA-62", "SEA-42"))
+    only = Receipts()
+    only.accept(["press", "显示概览", "预览就绪"], {"status": "verified", "sent": True})
+    assert only.covered(tail)
+    assert not only.covered(goal)
+    assert not only.covered("先核对数值，再" + tail)
+    assert not only.covered("不要" + tail)
+
+
 def test_link_readback_only_finishes_single_goal():
     receipts = Receipts()
     receipts.accept(["link", "项目明细"], {"status": "verified", "sent": True})

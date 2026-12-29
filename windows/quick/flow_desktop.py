@@ -6,6 +6,7 @@ import asyncio
 import os
 import threading
 import time
+from contextlib import contextmanager
 from ctypes import wintypes
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -71,6 +72,48 @@ def _count_visible(win, label, guard):
     return len(matches)
 
 
+class _Activity:
+    """Classify changes to LastInputInfo without recording keyboard input."""
+
+    def __init__(self, desktop):
+        self.desktop = desktop
+        self.lock = threading.Lock()
+        self.available = hasattr(desktop, "motion_at")
+        self.sending = False
+        self.intervened = False
+
+    def reset(self, state, *, submitting=False):
+        with self.lock:
+            self.stamp = state[2] if state else None
+            self.position = self.desktop.pointer() if self.available else None
+            self.intervened = False
+            self.return_held = self.available and submitting and self.desktop.key_down(0x0D)
+            self.release_by = time.monotonic() + 1.0
+
+    def check(self, state):
+        if self.intervened or not state:
+            return False
+        if state[2] == self.stamp:
+            return True
+        if self.available and self.stamp is not None and not any(
+            self.desktop.key_down(button) for button in (1, 2, 4, 5, 6)
+        ):
+            pos = self.desktop.pointer()
+            released = self.return_held and not self.desktop.key_down(0x0D)
+            if released:
+                self.return_held = False
+            # Only the upstroke of Enter already held on our dock gets a pass.
+            # A cursor displacement alone does not prove the latest event was a move.
+            if pos and self.position and (
+                (released and pos == self.position and time.monotonic() <= self.release_by)
+                or self.desktop.motion_at(pos, state[2])
+            ):
+                self.stamp, self.position = state[2], pos
+                return True
+        self.intervened = True
+        return False
+
+
 class Run:
     """A task-scoped capability. Old workers keep their own permanently revoked event."""
 
@@ -81,6 +124,11 @@ class Run:
         self.target = owner.display_target
         self.anchor = self.desktop.state()
         self.prior = getattr(owner, "prior_window", None)
+        self.activity = _Activity(self.desktop)
+        self.activity.reset(self.anchor, submitting=self._on_dock(self.anchor))
+        self.stop_reason = ""
+        self.launch = None
+        self.launch_window = None
         self.vision = Observer(capture, self.stop, enabled=lambda: not self.is_set())
         self.writes = set()
         self.sent = False
@@ -89,8 +137,25 @@ class Run:
         self.refresh_required = False
 
     def start(self):
-        if not self.is_set() and not repeat_count(self.goal):
+        if self.is_set():
+            return
+        if self.activity.available:
+            threading.Thread(target=self._watch_input, name="quick-input", daemon=True).start()
+        if not repeat_count(self.goal):
             self.vision.start()
+
+    def _watch_input(self):
+        # A subsequent pointer move must not hide a click while the model is busy.
+        # Only poll during a live task, never during our own SendInput operations.
+        while not self.stop.wait(0.012):
+            with self.activity.lock:
+                if self.activity.sending or self.activity.intervened or self.is_set():
+                    continue
+                state = self.desktop.state()
+                if state:
+                    self.activity.check(state)
+                    if self.launch:
+                        self._note_launch_window(state)
 
     def close(self):
         self.stop.set()
@@ -108,10 +173,68 @@ class Run:
     def wait(self, seconds):
         return self.stop.wait(seconds) or self.is_set()
 
+    @contextmanager
+    def injecting(self):
+        with self.activity.lock:
+            self.activity.sending = True
+        try:
+            yield
+        finally:
+            with self.activity.lock:
+                self.activity.sending = False
+
     def after_external_input(self):
         self.vision.invalidate()
         self.anchor = self.desktop.state()
+        self.activity.reset(self.anchor)
         self.prior = None
+
+    def after_launch(self, action):
+        # Starting an app does not inject keys. Keep observing user input even
+        # while waiting for its window, which may arrive after the executor ACK.
+        self.vision.invalidate()
+        expected = (
+            local_apps.BROWSER
+            if action.verb == "open_url"
+            else local_apps.by_name(str(action.args.get("text", "")).strip().removesuffix(".exe"))
+        )
+        if expected:
+            with self.activity.lock:
+                self.launch_window = None
+                self.launch = (expected, time.monotonic() + 3.0)
+                self._note_launch_window(self.desktop.state())
+        else:
+            # No reliable way to identify a later handoff for an unknown app.
+            self.anchor = self._current()
+            self.prior = None
+
+    def _note_launch_window(self, state):
+        # Limit the foreground transition itself, not the next model's latency.
+        if (
+            state and self.anchor and self.launch_window is None
+            and state[:2] != self.anchor[:2] and time.monotonic() <= self.launch[1]
+        ):
+            self.launch_window = state[:2]
+
+    def _accept_launch(self, state):
+        with self.activity.lock:
+            self._note_launch_window(state)
+        if state[:2] != (self.launch_window or self.anchor[:2]):
+            return self._reject("window")
+        try:
+            if not local_apps.Windows().matches(state[0], self.launch[0]):
+                return self._reject("focus" if state[:2] == self.anchor[:2] else "window")
+        except OSError:
+            return self._reject("focus")
+        current = self._current()
+        if not current or self.is_set():
+            return False
+        if current[:2] != state[:2]:
+            return self._reject("window")
+        with self.activity.lock:
+            self.anchor, self.prior, self.launch = current, None, None
+        self.vision.invalidate()
+        return True
 
     def return_from_editor(self):
         """Resume only via our own dock, back to the original window and process."""
@@ -122,29 +245,89 @@ class Run:
         origin = self.anchor[:2] if self.anchor[1] != os.getpid() else self.prior
         if origin and getattr(self.owner, "prior_window", None) == origin:
             self.anchor, self.prior = state, origin
+            self.activity.reset(state, submitting=True)
+            self.stop_reason = ""
+
+    def _on_dock(self, state):
+        return bool(state and state[:2] == (getattr(self.owner, "dock_hwnd", 0), os.getpid()))
+
+    def _reject(self, reason):
+        self.stop_reason = reason
+        return False
+
+    def _current(self):
+        with self.activity.lock:
+            state = self.desktop.state()
+            if not state:
+                self._reject("focus")
+            elif self.activity.check(state):
+                return state
+            else:
+                self._reject("input")
+        return None
+
+    def _returned(self, state):
+        if (
+            not self.prior or state[:2] != self.prior or self.is_set()
+            or getattr(self.owner, "prior_window", None) != self.prior
+        ):
+            return self._reject("window")
+        target = self.desktop.describe(self.prior[0])
+        if not target or target.value != self.prior:
+            return self._reject("focus")
+        self.anchor = state
+        self.stop_reason = ""
+        self.vision.invalidate()
+        return True
 
     def _bind(self):
-        current = self.desktop.state()
-        if not current or self.anchor != current or self.is_set():
+        if self.lost():
             return False
         # Typing into Quick puts the dock in front. Only restore the same external
         # window that held focus immediately before the dock. Never guess by title.
-        if current[1] == os.getpid():
-            if not self.prior or current[0] != getattr(self.owner, "dock_hwnd", 0):
-                return False
+        if self.anchor[1] == os.getpid():
+            if (
+                not self.prior or not self._on_dock(self.anchor)
+                or getattr(self.owner, "prior_window", None) != self.prior
+            ):
+                return self._reject("focus")
             target = self.desktop.describe(self.prior[0])
-            if not target or target.value != self.prior or self.is_set() or self.desktop.state() != current:
+            if not target or target.value != self.prior:
+                return self._reject("focus")
+            if self.lost():
                 return False
-            self.desktop.user.SetForegroundWindow(wintypes.HWND(self.prior[0]))
-            new = self.desktop.state()
-            if not new or new[:2] != self.prior or current[2] != new[2]:
-                return False
-            self.anchor = new
-            self.vision.invalidate()
-        return not self.lost()
+            if not self._on_dock(self.anchor):
+                return True
+            if not self.desktop.user.SetForegroundWindow(wintypes.HWND(self.prior[0])):
+                return self._reject("focus")
+            # Activation across input queues can finish after SetForegroundWindow.
+            # Wait only through the dock / no-foreground interval. Never chase a third window.
+            deadline = time.monotonic() + 0.18
+            while not self.is_set():
+                new = self._current()
+                if new and not self._on_dock(new):
+                    return self._returned(new) and not self.lost()
+                if self.activity.intervened:
+                    return False
+                if time.monotonic() >= deadline or self.wait(0.008):
+                    return self._reject("focus")
+            return False
+        return True
 
     def lost(self):
-        return self.is_set() or not self.anchor or self.desktop.state() != self.anchor
+        if self.is_set() or not self.anchor:
+            return True
+        current = self._current()
+        if not current:
+            return True
+        if self.launch:
+            return not self._accept_launch(current)
+        if current[:2] != self.anchor[:2]:
+            if self._on_dock(self.anchor) and current[:2] == self.prior:
+                return not self._returned(current)
+            self._reject("window")
+            return True
+        return False
 
     def _check(self, win):
         win._guard(self)
@@ -394,11 +577,13 @@ class Run:
                 "click", {"x": point[0], "y": point[1], "button": "left"}, f"click {point[0]} {point[1]}"
             )
             self.sent = True
-            reply = await self.owner.executor.execute(click, fresh)
-            state = self.desktop.state()
-            if not reply.ok or self.is_set() or not state or state[:2] != self.anchor[:2]:
-                return self._result("unknown")
-            self.anchor = state
+            with self.injecting():
+                reply = await self.owner.executor.execute(click, fresh)
+                state = self.desktop.state()
+                if not reply.ok or self.is_set() or not state or state[:2] != self.anchor[:2]:
+                    return self._result("unknown")
+                self.anchor = state
+                self.activity.reset(state)
             prior = point
         return self._result(
             "takeover" if self.lost() else "partial" if count else "unknown" if self.sent else "missing"

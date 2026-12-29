@@ -365,6 +365,8 @@ class Client(ms.MiniSkydiveWindowsClient):
                 self.flow = flow_desktop.Run(self, tid, str(data.get("title", "")), self._capture_flow)
                 self.flow.start()
             elif self.flow and self.flow.task_id == tid and data.get("state") != "active":
+                if data.get("outcome") == "taken_over":
+                    data["stop_reason"] = self.flow.stop_reason or "target"
                 self._end_flow()
         if kind == "live.activity" and data.get("who") == "user":
             self.voice_hold = bool(data.get("active"))
@@ -406,7 +408,7 @@ class Client(ms.MiniSkydiveWindowsClient):
                 return False, "desktop_taken_over"
             if not current:
                 return False, "visual_target_changed"
-        if run and parsed.verb in ("type", "hotkey", "press") and not run._bind():
+        if run and parsed.verb in ("type", "hotkey", "press") and not await asyncio.to_thread(run._bind):
             return False, "desktop_taken_over"
         chain = self.navigation
         if parsed.verb == "nav":
@@ -429,9 +431,23 @@ class Client(ms.MiniSkydiveWindowsClient):
                         pass  # Optional targeting cannot fail the primary click.
         if self.input_blocked():
             return False, "superseded"
-        result = await super()._execute_frame_action(parsed, target, frames, frame_seq)
-        if run and run is self.flow and result[0] and parsed.verb not in ("wait", "say", "done", "noop"):
-            run.after_external_input()
+        if run and parsed.verb in ("open_app", "open_url"):
+            if run.lost():
+                return False, "desktop_taken_over"
+            result = await super()._execute_frame_action(parsed, target, frames, frame_seq)
+            if result[0] and run is self.flow:
+                run.after_launch(parsed)
+        elif run and parsed.verb not in (
+            "wait", "say", "done", "noop", "escalate", "pen", "marker", "label", "caption", "clear",
+        ):
+            if run.lost():
+                return False, "desktop_taken_over"
+            with run.injecting():
+                result = await super()._execute_frame_action(parsed, target, frames, frame_seq)
+                if result[0] and run is self.flow:
+                    run.after_external_input()
+        else:
+            result = await super()._execute_frame_action(parsed, target, frames, frame_seq)
         if result[0] and hwnd and chain is self.navigation:
             try:
                 chain.begin(desktop, hwnd)

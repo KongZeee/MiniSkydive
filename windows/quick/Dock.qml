@@ -159,7 +159,7 @@ Window {
                 if (dock.visible && v.state==="waiting_user")
                     dock.note(dock.t("没有找到唯一可用的目标，请核对窗口和控件名称。","Check the active window and the target name."))
                 if (dock.visible && v.state==="taken_over")
-                    dock.note(dock.t("检测到接管或窗口变化，已停止。","Control or window changed. Stopped."))
+                    dock.note(v.stopReason || dock.t("无法确认操作目标，已停止。","Could not verify the target. Stopped."))
                 break
             case "panel":dock.openTab(v);break
             case "choices":if(dock.visible)reply.showChoices(v);break

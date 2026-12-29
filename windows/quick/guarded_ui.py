@@ -99,6 +99,10 @@ def choices(names, plans):
     return None
 
 
+class _MousePoint(ct.Structure):
+    _fields_ = [("x", ct.c_int), ("y", ct.c_int), ("time", wt.DWORD), ("extra", ct.c_size_t)]
+
+
 class Desktop:
     def __init__(self):
         self.user = ct.WinDLL("user32")
@@ -112,6 +116,24 @@ class Desktop:
     def point(self, x, y):
         child = self.user.WindowFromPoint(wt.POINT(x, y))
         return self.user.GetAncestor(child, 2) if child else None
+
+    def key_down(self, button):
+        return bool(self.user.GetAsyncKeyState(button) & 0x8000)
+
+    def pointer(self):
+        position = wt.POINT()
+        if self.user.GetCursorPos(ct.byref(position)):
+            return position.x, position.y
+        return None
+
+    def motion_at(self, position, stamp):
+        # Match the event timestamp exactly. Another move can arrive between
+        # GetLastInputInfo and GetCursorPos on a high-polling-rate mouse.
+        # Windows expects unsigned 16-bit display coordinates on negative monitors.
+        query = _MousePoint(position[0] & 0xFFFF, position[1] & 0xFFFF, 0, 0)
+        points = (_MousePoint * 8)()
+        count = self.user.GetMouseMovePointsEx(ct.sizeof(query), ct.byref(query), points, len(points), 1)
+        return any(points[i].time == stamp for i in range(count))
 
     def named_window(self, title):
         user = self.user

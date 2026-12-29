@@ -14,7 +14,7 @@ from PIL import Image, ImageDraw
 
 from skydive_agent.agent.quick_flow import valid_export
 from skydive_agent.types import ScreenFrame
-from windows.quick import flow_desktop, flow_vision, office_tools
+from windows.quick import flow_desktop, flow_vision, office_tools, task_status
 
 
 def test_frame_cache_is_optional_bounded_and_never_defaults_to_the_latest():
@@ -189,6 +189,157 @@ def test_editor_handoff_never_rebinds_to_a_different_application():
     run.close()
     client.display_target = "auto"
     assert run.is_set()
+
+
+class InputDesktop:
+    def __init__(self, owner):
+        self.origin = owner.prior_window
+        self.dock = (owner.dock_hwnd, os.getpid())
+        self.front = self.dock
+        self.stamp = 84
+        self.moved = None
+        self.position = (20, 30)
+        self.down = set()
+        self.transitions = []
+        self.restores = 0
+        self.user = SimpleNamespace(SetForegroundWindow=self.restore)
+
+    def state(self):
+        if self.transitions:
+            self.front = self.transitions.pop(0)
+        return (*self.front, self.stamp) if self.front else None
+
+    def describe(self, hwnd):
+        assert hwnd == self.origin[0]
+        return SimpleNamespace(value=self.origin)
+
+    def restore(self, hwnd):
+        assert hwnd.value == self.origin[0]
+        self.restores += 1
+        self.transitions = [self.dock, None, self.origin]
+        return True
+
+    def key_down(self, button):
+        return button in self.down
+
+    def pointer(self):
+        return self.position
+
+    def motion_at(self, position, stamp):
+        return stamp == self.moved
+
+
+def dock_run(*, held=False):
+    owner, old = session()
+    old.close()
+    desk = InputDesktop(owner)
+    if held:
+        desk.down.add(13)
+    owner.flow = flow_desktop.Run(owner, "5", "勾选「状态」", lambda: None, desktop=desk)
+    return owner.flow, desk
+
+
+def test_enter_up_then_async_foreground_handoff_and_pointer_motion():
+    run, desk = dock_run(held=True)
+    desk.down.clear()
+    desk.stamp += 1
+    assert run._bind() and desk.restores == 1 and run.anchor[:2] == desk.origin
+    for i in range(3):
+        desk.position = (20 + i, 30)
+        desk.stamp = desk.moved = desk.stamp + 1
+        assert not run.lost()
+    # A second keyboard event must not inherit permission from submission.
+    desk.stamp += 1
+    assert run.lost() and run.stop_reason == "input"
+    desk.stamp = desk.moved = desk.stamp + 1
+    assert run.lost()
+
+
+def test_dock_can_give_back_focus_before_first_action_without_reactivating():
+    run, desk = dock_run()
+    desk.front = desk.origin
+    assert run._bind() and desk.restores == 0
+    assert run.anchor[:2] == desk.origin
+
+
+@pytest.mark.parametrize("change", ["focus", "pid", "hwnd", "prior", "expired", "click", "unproven", "failed"])
+def test_handoff_does_not_ignore_other_activity_or_steal_focus(change, monkeypatch):
+    run, desk = dock_run(held=change == "expired")
+    if change == "focus":
+        desk.front = (500, 890)
+    elif change == "pid":
+        desk.front = (desk.origin[0], 1234)
+    elif change == "hwnd":
+        desk.front = (500, desk.origin[1])
+    elif change == "prior":
+        run.owner.prior_window = (600, 78)
+    elif change == "expired":
+        desk.down.clear()
+        desk.stamp += 1
+        monkeypatch.setattr(flow_desktop.time, "monotonic", lambda: run.activity.release_by + 2)
+    elif change == "click":
+        desk.down.add(1)
+        desk.stamp = desk.moved = 88
+    elif change == "unproven":
+        desk.position = (31, 52)
+        desk.stamp += 1
+    else:
+        desk.user.SetForegroundWindow = lambda hwnd: False
+    assert not run._bind() and desk.restores == 0
+    assert run.stop_reason in ("input", "window", "focus")
+
+
+def test_third_window_interrupts_pending_activation_even_if_original_would_follow():
+    run, desk = dock_run()
+
+    def switch(hwnd):
+        desk.transitions = [None, (300, 45), desk.origin]
+        return True
+
+    desk.user.SetForegroundWindow = switch
+    assert not run._bind() and run.stop_reason == "window"
+    assert desk.transitions == [desk.origin]
+
+
+@pytest.mark.parametrize("case", ["delay", "late_model", "other_app", "other_window", "user_input", "timeout"])
+def test_launch_requires_matching_process_without_user_input(case, monkeypatch):
+    run, desk = dock_run()
+    assert run._bind()
+    launched = (987, 432)
+    monkeypatch.setattr(
+        flow_desktop.local_apps,
+        "Windows",
+        lambda: SimpleNamespace(matches=lambda hwnd, app: app == flow_desktop.local_apps.BROWSER and case != "other_app"),
+    )
+    run.after_launch(SimpleNamespace(verb="open_url"))
+    desk.front = launched
+    if case in ("late_model", "other_window"):
+        run._note_launch_window(desk.state())
+    if case == "other_window":
+        desk.front = (998, launched[1])
+    if case == "user_input":
+        desk.stamp += 1
+    if case in ("late_model", "timeout"):
+        deadline = run.launch[1]
+        monkeypatch.setattr(flow_desktop.time, "monotonic", lambda: deadline + 12)
+    if case in ("delay", "late_model"):
+        assert not run.lost() and run.anchor[:2] == launched
+        desk.front = desk.origin
+    assert run.lost()
+
+
+def test_only_own_successful_input_advances_the_input_stamp():
+    run, desk = dock_run()
+    assert run._bind()
+    with run.injecting():
+        desk.stamp += 1
+        run.after_external_input()
+    assert not run.lost() and not run.activity.sending
+    desk.stamp += 1
+    assert run.lost()
+    assert "鼠标" in task_status.stopped(run.stop_reason, True)
+    assert "window" in task_status.stopped("window", False)
+    assert "原窗口" in task_status.stopped("focus", True)
 
 
 def test_owner_task_and_mode_gate_each_action_and_unknown_effect_closes_run():

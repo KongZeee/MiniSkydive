@@ -20,6 +20,16 @@ _ERRORS = {
 }
 
 
+def stopped(reason, zh):
+    messages = {
+        "input": ("检测到新的鼠标或键盘操作，已停止。", "Mouse or keyboard input detected. Stopped."),
+        "window": ("前台窗口已切换，已停止。", "Another window is active. Stopped."),
+        "focus": ("无法确认原窗口，请切回目标窗口再试。", "Could not restore focus. Return to the target window."),
+        "target": ("无法确认操作目标，已停止。", "Could not verify the target. Stopped."),
+    }
+    return messages.get(reason, messages["target"])[0 if zh else 1]
+
+
 def failure(data, zh, allow_retry):
     def t(cn, en):
         return cn if zh else en

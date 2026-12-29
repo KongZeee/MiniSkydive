@@ -94,6 +94,11 @@ _VALUE = re.compile(
     re.IGNORECASE,
 )
 _SEP = re.compile(r"\s*(?:[，,、；;]\s*(?:然后|再|并且|并|同时|最后)?|并且|然后|并将|以及| and )\s*", re.IGNORECASE)
+_PRESS_RESULT = re.compile(
+    rf"(?:点击|点按|按下|click |press )\s*{_NAME}\s*"
+    rf"(?:并等待|并确认出现|直到出现|and wait for )\s*{_NAME}[。.]?",
+    re.IGNORECASE,
+)
 MAX_FLOW = 6
 MAX_RECORD = 18000
 
@@ -414,6 +419,21 @@ class Receipts:
         if not self.confirmed or self.halted or self.pending:
             return False
         last = self.confirmed[-1]
+        if last[0] == "press":
+            # A verified press already checked that its named result newly appeared.
+            # This is completion evidence only. Never add button presses to direct_plan.
+            if len(goal) > 1000 or _HIGH.search(goal):
+                return False
+            text = goal.strip()
+            for end, start in [(0, 0), *(sep.span() for sep in _SEP.finditer(text))]:
+                match = _PRESS_RESULT.fullmatch(text, start)
+                if not match or [_value(match.groups()[:4]), _value(match.groups()[4:])] != last[1:]:
+                    continue
+                if not start:
+                    return len(self.confirmed) == 1
+                plan = direct_plan(text[:end])
+                return bool(plan and self.confirmed[:-1] == plan)
+            return False
         if last[0] == "link":
             name = re.escape(last[1])
             return bool(

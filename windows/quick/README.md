@@ -35,6 +35,8 @@
 
 先说「暂停任务」可暂缓后续操作，保留当前进度和队列。「继续」时会重新查找控件或依据新画面决策。窗口被接管、结果不确定或发生超时时，查看任务记录后再决定下一步。Esc、红色停止按钮、「停止」以及隐藏窗口都会终止任务。
 
+通用任务会核对前台窗口和进程。悬浮条交还焦点时只认之前的窗口。提交时已经按住的回车松开，或 Windows 能确认的单纯鼠标移动，通常不会中断操作。遇到其他输入、陌生窗口或无法核实的目标时，悬浮条和历史记录会说明停止原因。指针移动不适合作为急停手段，请使用 Esc 或停止按钮。
+
 使用本地语音识别时，程序一检测到说话就暂停后续操作和语音播报。悬浮条显示临时识别结果，等整句话说完才决定下一步。「停一下」「取消当前任务」等整句会在本机处理，「停止播放音乐」仍按正常指令理解。想可靠地立即停止时请用红色按钮。识别失败会停下并提示重说，短语气词可能让原操作继续。切换到服务商自己的实时语音模式时，分句和打断由相应服务处理。
 
 本地 Silero 和 SenseVoice 组合会在内存中保留起音前最多 96 毫秒，在安静句尾提前识别一次。继续说话时会丢弃这个候选结果。关闭监听时会清空本轮的音频缓冲区。此项预处理不会启动新的云端模型请求。
@@ -179,6 +181,8 @@ Click **−** to stop the current task, pause voice input and hide to the tray. 
 Keep local app commands, multi-step workflows and acceleration enabled. On the Quick-owned Windows backend, supported directives can start after the first complete model record. Up to six named operations run serially with live readback. An explicit set of control states can run locally without inference. Use **Pause** and **Resume** to hold the next operation. Typing and speaking also hold dispatch until the draft clears, a question is routed or a new request replaces the task.
 
 Use `/ask question` for an independent text-only answer, `/next task` for the success-only queue, and `/now task` to replace. Stop clears the queue. Already delivered input cannot be undone. The browser reader can send visible page text to the selected model. Document tools create unique, verified .xlsx, .docx or .pptx files under **Documents / MiniSkydive**. Use History to open the folder.
+
+Quick checks the foreground window and process before continuing a desktop task. It can recognize release of the Enter key used for submission and pointer motion reported by Windows. Other input, an unexpected window or an unverified target can stop a task. The bar and History show the reason. Use Esc or Stop for an immediate stop.
 
 ### Reasoning effort
 

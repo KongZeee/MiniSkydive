@@ -715,8 +715,8 @@ Window {
                                     Txt{
                                         text:task.modelData.time+"     "+(task.modelData.paused && task.modelData.state==="active"?panel.t("已暂停","Paused"):panel.ui.cn?
                                              ({active:"执行中",done:"已完成",stopped:"已停止",failed:"失败",timeout:"响应超时",interrupted:"已中断 · 结果待确认",
-                                               choice:"待选择",dispatched:"已交给浏览器",partial:"部分完成",waiting_user:"待处理",taken_over:"已接管",completed_unverified:"已执行 · 未复核",unverified:"结果待确认"})[task.modelData.state]||task.modelData.state:
-                                             ({choice:"Choose a match",interrupted:"Interrupted · Check result",dispatched:"Sent to browser",partial:"Partial",waiting_user:"Needs input",taken_over:"Taken over",completed_unverified:"Executed · not verified",unverified:"Check result"})[task.modelData.state]||task.modelData.state)
+                                               choice:"待选择",dispatched:"已交给浏览器",partial:"部分完成",waiting_user:"待处理",taken_over:"已停止",completed_unverified:"已执行 · 未复核",unverified:"结果待确认"})[task.modelData.state]||task.modelData.state:
+                                             ({choice:"Choose a match",interrupted:"Interrupted · Check result",dispatched:"Sent to browser",partial:"Partial",waiting_user:"Needs input",taken_over:"Stopped",completed_unverified:"Executed · not verified",unverified:"Check result"})[task.modelData.state]||task.modelData.state)
                                         color:panel.accent;font.pixelSize:12;Layout.fillWidth:true
                                     }
                                     RetryButton {

@@ -748,6 +748,10 @@ class Bridge(QObject):
                 row["notes"] = [*row.get("verified", []), *(str(n) for n in notes)]
             elif data.get("note"):
                 row["notes"].append(str(data.get("note")))
+            if row["state"] == "taken_over":
+                row["stopReason"] = task_status.stopped(data.get("stop_reason"), self.config["zh"])
+                if row["stopReason"] not in row["notes"]:
+                    row["notes"].append(row["stopReason"])
             if data.get("outcome") == "error":
                 if "startedAt" in row:
                     data = dict(data, total_s=max(data.get("total_s", 0), time.monotonic() - row["startedAt"]))
