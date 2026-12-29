@@ -4,17 +4,20 @@ Rectangle {
     property bool light: false
     property bool glass: true
     property bool sheet: false
+    property bool clearMaterial: false
+    property bool panelSurface: false
     property real shine: 0.25
     property real glow: 0
     property color surface: light ? "#ecf6faff" : (sheet ? (glass ? "#e2111928":"#fa131a26") : (glass ? "#b10b1525":"#f5141d30"))
     radius: height/2
     antialiasing: true
-    color: surface
-    border.color: light ? "#95ffffff" : "#44dfecff"
+    color: clearMaterial ? (panelSurface ? "#32101419" : "#0e000000") : surface
+    border.color: clearMaterial ? (panelSurface ? "#44ffffff" : "transparent") : light ? "#95ffffff" : "#44dfecff"
     border.width: 1
     Rectangle {
         anchors.fill: parent; anchors.margins: 1; radius: parent.radius-1
         antialiasing: true
+        visible: !base.clearMaterial
         gradient: Gradient {
             GradientStop {position:0;color: base.light ? "#acffffff":(base.sheet?"#12cdecff":"#32cae6ff")}
             GradientStop {position:0.13;color:base.light ? "#47ffffff":(base.sheet?"#06bcd5ff":"#1ca2c5ff")}
@@ -24,7 +27,7 @@ Rectangle {
         }
     }
     Rectangle {
-        anchors.fill: parent; anchors.margins: 1; radius: parent.radius-1; visible: !base.sheet
+        anchors.fill: parent; anchors.margins: 1; radius: parent.radius-1; visible: !base.sheet && !base.clearMaterial
         gradient: Gradient {
             orientation:Gradient.Horizontal
             GradientStop {position:0;color:"#207bebff"}
@@ -35,9 +38,11 @@ Rectangle {
     }
     Rectangle {
         anchors.fill: parent; anchors.margins: 1; radius: parent.radius-1
+        visible: !base.clearMaterial
         color:"transparent"; border.width: 1; border.color:base.light?"#ccffffff":"#18ffffff"
     }
     Rectangle {
+        visible: !base.clearMaterial
         x: base.radius*.84; width: parent.width-x*2; height:1; y:1
         gradient: Gradient {
             orientation:Gradient.Horizontal
@@ -49,7 +54,7 @@ Rectangle {
         }
     }
     Rectangle {
-        visible: opacity>.01; opacity: base.glow
+        visible: !base.clearMaterial && opacity>.01; opacity: base.glow
         anchors.fill:parent; anchors.margins: 1; radius: parent.radius-1
         gradient: Gradient {
             orientation:Gradient.Horizontal
@@ -59,6 +64,7 @@ Rectangle {
         }
     }
     Rectangle {
+        visible: !base.clearMaterial
         width: Math.min(parent.width*.23,130); height:2
         x:(base.width-width-2*base.radius)*base.shine+base.radius; y:1
         opacity:base.glow

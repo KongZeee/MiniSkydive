@@ -8,8 +8,9 @@ Window {
     title: "MiniSkydive Quick"
     color: "transparent"
     flags: Qt.Window | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.NoDropShadowWindowHint
-    width: Math.min(610, Screen.desktopAvailableWidth-24)
-    height: 66
+    width: Math.min(glass ? 560 : 610, Screen.desktopAvailableWidth-24)
+    height: glass ? 52 : 66
+    property bool clearMaterial: false
     property bool demo: false
     property bool pending: false
     property bool taskBusy: false
@@ -25,10 +26,10 @@ Window {
     property bool light: cfg.theme==="light" || (cfg.theme==="auto" && systemLight)
     property bool glass: cfg.theme==="glass"
     property bool cn: cfg.zh
-    readonly property color fg:light?"#14203a":"#f5f9ff"
-    readonly property color sub:light?"#495c72":"#bed2e8"
-    readonly property color muted:light?"#63778d":"#afc2da"
-    readonly property color accent: light?"#005cc2":"#81deff"
+    readonly property color fg:light?"#14203a":glass?"#ffffff":"#f5f9ff"
+    readonly property color sub:light?"#495c72":glass?"#f5f9ff":"#bed2e8"
+    readonly property color muted:light?"#63778d":glass?"#f1f5fc":"#afc2da"
+    readonly property color accent: light?"#005cc2":glass?"#c6faff":"#81deff"
     readonly property color card: light?"#91ffffff":"#1173a5da"
     readonly property color edge: light?"#2d0c385d":"#23b3daff"
     readonly property string family:cn?"Microsoft YaHei UI":"Segoe UI Variable"
@@ -60,7 +61,15 @@ Window {
         benchTimer.start()
     }
     property bool benchRight: false
-    Timer { id:benchTimer; interval:150; repeat:true; onTriggered:{dock.benchRight=!dock.benchRight; dock.cursorX=dock.benchRight?.89:.07;marks.simulate()} }
+    Timer {
+        id:benchTimer; interval:150; repeat:true
+        onTriggered:{
+            dock.benchRight=!dock.benchRight
+            dock.cursorX=dock.benchRight?.89:.07
+            optics.aim(dock.benchRight?.89:.07,dock.benchRight?.68:-.68)
+            marks.simulate()
+        }
+    }
     Connections {
         target: bridge
         function onChanged(kind,v) {
@@ -112,35 +121,48 @@ Window {
     Shortcut {sequence:"Escape";onActivated:bridge.action("stop")}
     Frost {
         id: shell; anchors.fill:parent
-        light:dock.light; glass:dock.glass
+        light:dock.light; glass:dock.glass;clearMaterial:dock.clearMaterial
         shine:dock.cursorX;glow:dock.highlight
+    }
+    GlassMotion {
+        id:optics
+        anchors.fill:parent
+        enabledGlass:dock.glass && dock.clearMaterial
+        hot:entry.activeFocus || dock.hearing
     }
     HoverHandler {
         id:hover
         blocking:false
         onPointChanged:{
-            dock.cursorX=Math.max(.01,Math.min(.99,point.position.x/dock.width))
+            if(hovered) {
+                if(dock.clearMaterial)optics.aim(point.position.x/dock.width,2*point.position.y/dock.height-1)
+                else dock.cursorX=Math.max(.01,Math.min(.99,point.position.x/dock.width))
+            }
         }
-        onHoveredChanged:if(!hovered)bridge.tilt(0,0)
+        onHoveredChanged:if(!hovered && !dock.demo)optics.leave()
     }
-    onCursorXChanged: if (glass && (hover.hovered||demo)) bridge.tilt((cursorX-.5)*28,2.4)
     MouseArea {
         anchors.fill:parent
         cursorShape:Qt.OpenHandCursor
         onPressed:bridge.drag("dock")
     }
     RowLayout {
-        anchors.fill:parent; anchors.leftMargin:9; anchors.rightMargin:12
-        spacing:3
+        anchors.fill:parent; anchors.leftMargin:dock.glass?4:9; anchors.rightMargin:dock.glass?9:12
+        spacing:dock.glass?0:3
         Glyph {
             name:"grip"; ink:dock.muted;stroke:3.4
-            Layout.preferredWidth:15; Layout.preferredHeight:15
+            Layout.preferredWidth:dock.glass?12:15; Layout.preferredHeight:15
             opacity:.78
         }
         AbstractButton {
             id: mic
             objectName:"mic"
-            Layout.preferredWidth:46;Layout.preferredHeight:46
+            readonly property string stateKey: dock.pending ? "st_connecting" :
+                dock.busy ? "st_working" : !dock.live ? "st_paused" :
+                dock.hearing ? "st_hearing" : "st_listening"
+            readonly property color statusColor: !dock.live ? dock.sub : dock.hearing || dock.busy ? "#c6faff" : "#adffe0"
+            Layout.preferredWidth:dock.glass ? statusLabel.width+44 : 46
+            Layout.preferredHeight:dock.glass ? 36 : 46
             hoverEnabled:true
             Accessible.name:dock.live?dock.t("暂停语音","Pause voice"):dock.t("开启语音","Start voice")
             ToolTip.text:Accessible.name;ToolTip.visible:hovered;ToolTip.delay:480
@@ -150,23 +172,40 @@ Window {
             Behavior on scale{ NumberAnimation{duration:155;easing.type:Easing.OutCubic} }
             HoverHandler{cursorShape:Qt.PointingHandCursor}
             background:Rectangle {
-                radius:width/2
-                border.width:1;border.color:mic.activeFocus?"#fcffff":"#9df3faff"
-                gradient:Gradient {
+                radius:height/2
+                color:mic.down?"#4affffff":mic.hovered||mic.activeFocus?"#36ffffff":"#17f5f9ff"
+                border.width:dock.glass?0:1;border.color:mic.activeFocus?"#fcffff":"#9df3faff"
+                gradient:dock.glass ? null : colorFill
+                Gradient {
+                    id:colorFill
                     GradientStop {position:0;color:dock.live?"#58f5c2":"#79e9ff";Behavior on color{ColorAnimation{duration:220}}}
                     GradientStop {position:.55;color:dock.live?"#08a6b0":"#347afa";Behavior on color{ColorAnimation{duration:220}}}
                     GradientStop {position:1;color:dock.live?"#0953a8":"#5542cf";Behavior on color{ColorAnimation{duration:220}}}
                 }
-                Rectangle {anchors.fill:parent; anchors.margins:3;radius:width/2;color:"transparent";border.color:"#52f4ffff"}
+                Rectangle {visible:!dock.glass;anchors.fill:parent; anchors.margins:3;radius:width/2;color:"transparent";border.color:"#52f4ffff"}
             }
             contentItem: Item {
+                GlassInk {
+                    id:statusLabel; x:36; chinese:dock.cn
+                    key:dock.glass ? mic.stateKey : ""
+                }
+                GlassInk {
+                    x:6; key:dock.glass?"mic_off":"";icon:true
+                    opacity:dock.live?0:1
+                    Behavior on opacity {NumberAnimation{duration:160}}
+                }
                 Glyph {
-                    anchors.centerIn:parent;name:"mic";width:23;height:23;stroke:2
+                    visible:!dock.glass;anchors.centerIn:parent
+                    name:"mic";width:23;height:width;stroke:2
+                    ink:"white"
                     opacity:dock.live?0:1
                     Behavior on opacity {NumberAnimation{duration:160}}
                 }
                 Row {
-                    spacing:2.6;anchors.centerIn:parent;opacity:dock.live?1:0
+                    spacing:2.6;anchors.verticalCenter:parent.verticalCenter
+                    x:dock.glass?8:(parent.width-width)/2;opacity:dock.live?1:0
+                    layer.enabled:dock.clearMaterial && dock.live
+                    layer.effect:InkShadow {}
                     Behavior on opacity {NumberAnimation{duration:160}}
                     Repeater {
                         model:5
@@ -174,7 +213,7 @@ Window {
                             id: waveBar
                             required property int index
                             width:2.55;height:[10,18,25,16,11][index];radius:1.26
-                            color:"white";anchors.verticalCenter:parent.verticalCenter
+                            color:dock.glass?mic.statusColor:"white";anchors.verticalCenter:parent.verticalCenter
                             SequentialAnimation on scale {
                                 running:dock.live && dock.visible
                                 loops:Animation.Infinite
@@ -195,17 +234,30 @@ Window {
                 verticalAlignment:TextInput.AlignVCenter
                 font.family:dock.family;font.pixelSize:15;font.hintingPreference:Font.PreferNoHinting
                 color:dock.fg;clip:true
+                layer.enabled:dock.clearMaterial && entry.activeFocus
+                layer.effect:InkShadow {}
                 selectionColor:"#446aff";selectedTextColor:"white"
                 selectByMouse:true
                 onAccepted:if(!dock.busy)dock.attempt()
             }
+            GlassInk {
+                id:prompt; x:-4; chinese:dock.cn
+                key:dock.glass?(dock.live?"bar_placeholder":"bar_placeholder_paused"):""
+                visible:dock.glass && !dock.busy && !entry.activeFocus && !entry.displayText.length &&
+                        !entry.preeditText.length && width<=parent.width+8 && status===Image.Ready
+                MouseArea {anchors.fill:parent;cursorShape:Qt.IBeamCursor;onClicked:entry.forceActiveFocus()}
+            }
             Text {
-                visible:!entry.displayText.length && !entry.preeditText.length
+                visible:!prompt.visible && !entry.displayText.length && !entry.preeditText.length && (!dock.glass || !entry.activeFocus)
                 anchors.fill:parent;verticalAlignment:Text.AlignVCenter
+                layer.enabled:dock.clearMaterial && visible
+                layer.effect:InkShadow {}
                 font:entry.font;color:dock.busy||dock.live?dock.accent:dock.sub
                 elide:Text.ElideRight;textFormat:Text.PlainText
                 text:dock.pending?dock.t("正在启动本地服务…","Starting local service…"):
                      dock.busy?(dock.phase || dock.t("正在执行任务…","Working…")):
+                     dock.glass?(dock.live ? dock.t("向 MiniSkydive 提问，或直接说话…","Ask MiniSkydive, or just speak…"):
+                        dock.t("语音已暂停，仍可输入指令…","Voice paused. Type a request…")):
                      dock.hearing?dock.t("正在听…","Listening…"):
                      dock.live?dock.t("语音已开启，随时可以打断","Listening · interrupt anytime"):
                      dock.t("输入指令，或点击麦克风说话","Type a request or tap the mic")
@@ -240,14 +292,17 @@ Window {
             onClicked:dock.attempt()
         }
         Rectangle {Layout.preferredHeight:23;Layout.preferredWidth:1;Layout.leftMargin:5;Layout.rightMargin:6;color:dock.light?"#30081530":"#42b2caef"}
-        Tool {glyph:"clear";tip:dock.t("清除标注","Clear annotations");ink:dock.sub; onClicked:bridge.action("clear")}
-        Tool {glyph:"history";tip:dock.t("任务记录","History");ink:dock.sub; onClicked:dock.openTab(4)}
-        Tool {glyph:"sliders";tip:dock.t("设置 · Ctrl+,","Settings · Ctrl+,");ink:dock.fg; onClicked:dock.openTab(0)}
+        Tool {glyph:"clear";tip:dock.t("清除标注","Clear annotations");ink:dock.sub; onClicked:bridge.action("clear")
+            layer.enabled:dock.clearMaterial; layer.effect:InkShadow {}}
+        Tool {glyph:"history";originalIcon:dock.glass?"list":"";tip:dock.t("任务记录","History");ink:dock.sub; onClicked:dock.openTab(4)}
+        Tool {glyph:"sliders";originalIcon:dock.glass?"gear":"";tip:dock.t("设置 · Ctrl+,","Settings · Ctrl+,");ink:dock.fg; onClicked:dock.openTab(0)}
         Rectangle {Layout.preferredHeight:21;Layout.preferredWidth:1;Layout.leftMargin:2;Layout.rightMargin:2;color:dock.light?"#30081530":"#42b2caef"}
         Tool {objectName:"hideButton";glyph:"hide";size:20;ink:dock.fg
+              layer.enabled:dock.clearMaterial; layer.effect:InkShadow {}
               tip:dock.t("隐藏到托盘并暂停","Hide and pause")+(dock.hotkey?" · "+dock.hotkey:"")
               onClicked:bridge.action("hide")}
         Tool {objectName:"quitButton";glyph:"close";tip:dock.t("退出程序 · Ctrl+Q","Quit · Ctrl+Q")
+              originalIcon:dock.glass&&!hovered?"close":""
               ink:hovered?"#ff8e98":dock.fg;size:20;onClicked:bridge.action("quit")}
     }
     Panel { id:panel; ui:dock;transientParent:null }
@@ -255,6 +310,7 @@ Window {
     Pointer { id:marks; ui:dock;viewport:annotations;transientParent:null }
     Window {
         id:reply; objectName:"reply"; title:"MiniSkydive"
+        property bool clearMaterial:false
         flags:Qt.Tool|Qt.FramelessWindowHint|Qt.WindowStaysOnTopHint|Qt.NoDropShadowWindowHint|Qt.WindowDoesNotAcceptFocus
         transientParent:null
         color:"transparent";width:Math.min(dock.cfg.route_replies_to_captions ? 550:440,dock.width)
@@ -270,6 +326,9 @@ Window {
         HoverHandler {id:replyHover}
         Frost {
             anchors.fill:parent; radius:17; light:dock.light;glass:dock.glass; sheet:true
+            clearMaterial:reply.clearMaterial
+            layer.enabled:reply.clearMaterial
+            layer.effect:InkShadow {}
             NumberAnimation on opacity {id:fade;from:.08;to:1;duration:150;running:false}
             Flickable {
                 x:18;y:14;width:parent.width-100;height:parent.height-28

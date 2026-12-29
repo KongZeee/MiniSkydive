@@ -18,6 +18,7 @@ Window {
     property color accent:ui.accent
     property color edge:ui.edge
     property bool light:ui.light
+    property bool clearMaterial:false
     property string family:ui.family
     property string notice:""
     property var nav:[t("模型连接","Connection"),t("语音","Voice"),t("桌面控制","Desktop"),t("外观","Appearance"),t("任务记录","History")]
@@ -93,6 +94,8 @@ Window {
     component Txt:Text {
         color:panel.fg;font.family:panel.family;font.pixelSize:14
         textFormat:Text.PlainText;verticalAlignment:Text.AlignVCenter
+        layer.enabled:panel.clearMaterial
+        layer.effect:InkShadow {}
     }
     component Head:Txt {
         Layout.fillWidth:true; Layout.topMargin:2; font.pixelSize:13;color:panel.sub
@@ -107,7 +110,7 @@ Window {
         leftPadding:13;rightPadding:14;verticalAlignment:TextInput.AlignVCenter
         selectByMouse:true;selectionColor:"#4477ee"; selectedTextColor:"white"
         placeholderTextColor:panel.muted
-        background:Rectangle{radius:10;color:panel.light?"#bfffffff":"#4a050e1d"
+        background:Rectangle{radius:10;color:panel.light?"#bfffffff":panel.clearMaterial?"#64161a1e":"#4a050e1d"
             border.color:box.activeFocus?panel.accent:panel.edge
             Behavior on border.color{ColorAnimation{duration:150}}}
     }
@@ -199,10 +202,11 @@ Window {
     Frost {
         id:sheet
         anchors.fill:parent;sheet:true;radius:22;light:panel.light;glass:panel.ui.glass
+        panelSurface:true;clearMaterial:panel.clearMaterial
         NumberAnimation on opacity {id:lift;from:.4;to:1;duration:170;easing.type:Easing.OutQuad;running:false}
         MouseArea {width:parent.width-65;height:65;onPressed:bridge.drag("panel")}
         Rectangle {
-            anchors.fill:parent;anchors.margins:1;radius:21;color:"transparent"
+            anchors.fill:parent;anchors.margins:1;radius:21;color:"transparent";visible:!panel.clearMaterial
             gradient:Gradient {
                 orientation:Gradient.Horizontal
                 GradientStop {position:0;color:panel.light?"#1687c1ff":"#0c68aaff"}

@@ -31,9 +31,15 @@ The microphone starts paused. Select a vision model and endpoint in Settings bef
 
 Click **−** to stop the current task, pause voice input and hide to the tray. Click the tray icon to restore. **Ctrl+Alt+M** toggles visibility, with **Ctrl+Alt+F9** as a fallback. Click **×** on the bar to quit. The tray menu also offers Quit.
 
+## 液态玻璃 / Liquid glass
+
+在设置的「外观」中选择「液态玻璃」。启用 Windows 11 的透明效果后，悬浮条使用原版的 560 × 52 布局、5.5% 黑色底层、五点磨砂采样和双轴折射。文字和图标使用局部阴影。右侧额外保留了隐藏和退出按钮。若系统不支持对应的合成效果，界面会自动切换到可读的深色背景。
+
+Choose **Glass** in Appearance. On Windows 11 with transparency enabled, the Qt foreground sits over the original composition surface. A cached rim and local glyph shadows keep the center clear. Two highlights follow the cursor using the original damped spring. Windows reduced-motion settings disable pointer-driven tilt.
+
 ## 动画与界面检查 / Rendering checks
 
-Run these from the repository root. Each check exits automatically, without starting a backend session or requesting microphone access.
+Run these from the repository root. Each check exits automatically, without starting a backend session or requesting microphone access. For native liquid glass, verify that `lens`, `frost` and `clearMaterial` are all true in the report.
 
 ```powershell
 New-Item -ItemType Directory -Force .\runs\quick-check | Out-Null

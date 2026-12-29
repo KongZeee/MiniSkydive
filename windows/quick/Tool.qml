@@ -3,6 +3,7 @@ import QtQuick.Controls
 AbstractButton {
     id: b
     property string glyph: ""
+    property string originalIcon: ""
     property string tip: ""
     property color ink: "#e5eeff"
     property color activeInk: ink
@@ -25,7 +26,8 @@ AbstractButton {
         Behavior on color {ColorAnimation{duration:110}}
     }
     contentItem:Item {
-        Glyph {anchors.centerIn:parent; name:b.glyph;ink:b.tinted?b.activeInk:b.ink;width:b.size;height:width}
+        GlassInk {anchors.horizontalCenter:parent.horizontalCenter;key:b.originalIcon;icon:true}
+        Glyph {visible:!b.originalIcon;anchors.centerIn:parent;name:b.glyph;ink:b.tinted?b.activeInk:b.ink;width:b.size;height:width}
     }
     HoverHandler {cursorShape:Qt.PointingHandCursor}
 }

@@ -40,7 +40,7 @@ from PySide6.QtQuick import QQuickWindow
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 import transport
-from glass import Glass
+from glass import Glass, RimProvider
 from shortcuts import ToggleShortcut, offset_for_original
 
 
@@ -286,6 +286,12 @@ class Bridge(QObject):
     def drag(self, name):
         self.windows[name].startSystemMove()
 
+    @Slot(result=bool)
+    def glassMotion(self):
+        import ui_glass
+
+        return ui_glass.motion_enabled()
+
     @Slot(float, float)
     def tilt(self, x, y):
         self.fx.tilt(x, y)
@@ -368,6 +374,8 @@ def measure(app, bridge):
         report = {
             "native": len(bridge.fx.fx),
             "lens": bool(getattr(bridge.fx.fx.get(dock), "lens", None)),
+            "frost": bool(getattr(bridge.fx.fx.get(dock), "frost_enabled", False)),
+            "clearMaterial": bool(dock.property("clearMaterial")),
             "renderer": str(dock.rendererInterface().graphicsApi()),
             "screenHz": screen.refreshRate(),
             "resolution": [size.width(), size.height()],
@@ -467,6 +475,7 @@ def main():
         bridge.shortcut = ToggleShortcut(bridge.incoming)
         log.info("Show/hide shortcut %s", bridge.chord() or "unavailable")
     engine = QQmlApplicationEngine()
+    engine.addImageProvider("quickrim", RimProvider())
     engine.rootContext().setContextProperty("bridge", bridge)
     engine.load(QUrl.fromLocalFile(str(HERE / "Dock.qml")))
     if not engine.rootObjects():
