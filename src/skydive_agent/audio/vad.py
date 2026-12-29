@@ -214,6 +214,9 @@ class SileroVAD:
             self._scorer = _SileroOnnxScorer(_locate_silero_onnx(self.cfg.silero_model_path), self.cfg.sample_rate)
             self._prob_fn = self._scorer.score
         self._pending = bytearray()
+        # Session-only, opt-in lookback for short local utterances. Never retain across reset.
+        self.lookback_ms = 0
+        self._leading_bytes = 0
         self._in_speech = False
         self._voiced_ms = 0.0
         self._silence_ms = 0.0
@@ -227,6 +230,7 @@ class SileroVAD:
 
     def reset(self) -> None:
         self._pending.clear()
+        self._leading_bytes = 0
         self._in_speech = False
         self._voiced_ms = 0.0
         self._silence_ms = 0.0
@@ -235,6 +239,15 @@ class SileroVAD:
         self._last_partial_ms = 0.0
         if self._scorer is not None:
             self._scorer.reset_states()
+
+    def quiet_ending(self) -> tuple[bytes, int] | None:
+        """Offer one speculative local decode four frames before a likely quiet endpoint."""
+        if not self._in_speech or self._silence_ms < 128 or not self.cfg.streaming_partial:
+            return None
+        remaining = math.ceil((self.cfg.hangover_ms - self._silence_ms) / self._window_ms)
+        if remaining != 4 or rms_dbfs(self._utterance[-2 * self._window_bytes:]) > -58:
+            return None
+        return bytes(self._utterance), remaining * self._window_bytes
 
     def feed(self, pcm16: bytes) -> list[VADEvent]:
         if len(pcm16) < 2:
@@ -260,13 +273,19 @@ class SileroVAD:
                         initial = bytes(self._pre_roll)
                         self._pre_roll.clear()
                         self._utterance = bytearray(initial)
-                        events.append(VADEvent("speech_start", initial, len(initial) / self._bytes_per_ms, prob))
+                        events.append(VADEvent("speech_start", initial, self._voiced_ms, prob))
                 else:
                     self._voiced_ms = 0.0
-                    self._pre_roll.clear()
+                    keep = int(self.lookback_ms * self._bytes_per_ms)
+                    if keep > 0:
+                        self._pre_roll.extend(win)
+                        del self._pre_roll[:-keep]
+                    else:
+                        self._pre_roll.clear()
+                    self._leading_bytes = len(self._pre_roll)
                 continue
             self._utterance.extend(win)
-            total_ms = len(self._utterance) / self._bytes_per_ms
+            total_ms = (len(self._utterance) - self._leading_bytes) / self._bytes_per_ms
             if voiced:
                 self._silence_ms = 0.0
                 events.append(VADEvent("speech_chunk", win, self._window_ms, prob))
@@ -287,6 +306,7 @@ class SileroVAD:
                     self._last_partial_ms = 0.0
                     self._pre_roll.clear()
                     self._utterance.clear()
+                    self._leading_bytes = 0
                     if self._scorer is not None:
                         self._scorer.reset_states()
                     events.append(VADEvent("speech_end", full, total_ms, prob))
@@ -301,7 +321,7 @@ class SileroVAD:
         if self._pending:
             self._utterance.extend(self._pending)
         full = bytes(self._utterance)
-        total_ms = len(full) / self._bytes_per_ms
+        total_ms = (len(full) - self._leading_bytes) / self._bytes_per_ms
         self.reset()
         return [VADEvent("speech_end", full, total_ms)]
 

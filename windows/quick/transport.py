@@ -169,7 +169,8 @@ class Client(ms.MiniSkydiveWindowsClient):
     No Tk window / Tk timer is constructed. Connect only on a user request.
     """
 
-    extra_capabilities = ("action_wait", "guarded_navigation")
+    extra_capabilities = ("action_wait", "guarded_navigation", "duplex_control")
+    audio_block_s = 0.020
     parse_navigation = staticmethod(navigation)
 
     def __init__(self, signal):
@@ -178,6 +179,9 @@ class Client(ms.MiniSkydiveWindowsClient):
         self.net_loop = self._live_state_event = None
         self.stop_flag = threading.Event()
         self.live_on = False
+        self.control_revision = 0
+        self.control_hold = False
+        self.voice_hold = False
         self.owns_backend = False
         self.ws_url = ""
         self.tts_player = ms.LocalDesktopTTSPlayer()
@@ -185,6 +189,7 @@ class Client(ms.MiniSkydiveWindowsClient):
         self.navigation = None
         self.origin_x, self.origin_y, self.screen_w, self.screen_h = ms.get_windows_primary_bounds()
         self.executor = ms.WindowsExecutor(coord_space="pixel", display_target="auto")
+        self.executor.input_cancelled = self.input_blocked
         self.options(preferences())
         self.proc = None
         self.runner = None
@@ -207,16 +212,59 @@ class Client(ms.MiniSkydiveWindowsClient):
             self.navigation.cancel.set()
             self.navigation = None
 
+    def input_blocked(self):
+        return self.control_hold or self.voice_hold or self.stop_flag.is_set()
+
     def _post_net(self, kind, payload):
         if kind == "json" and payload.get("type") == "input.text.append":
+            if self.control_hold:
+                return False
             self._cancel_navigation()
             data = payload.get("data", {})
             if self.allow_navigation and not self.live_on:
                 self.navigation = guarded_ui.Navigation(data.get("text", ""))
-            payload = {**payload, "data": {**data, "guarded_navigation": self.navigation is not None}}
+            payload = {**payload, "data": {
+                **data, "guarded_navigation": self.navigation is not None, "control_revision": self.control_revision,
+            }}
         return super()._post_net(kind, payload)
 
+    def handle_control(self, kind, data):
+        """Keep input blocked until this socket confirms the old task is quiescent."""
+        if kind == "session.created":
+            self.voice_hold = self.control_hold = False
+            self._post_net("json", {"type": "client.state", "data": {"duplex_fast": self.allow_navigation}})
+        if kind == "input.interrupted":
+            if data.get("control_revision") == self.control_revision and self.control_hold:
+                self.voice_hold = self.control_hold = False
+                self.ui_queue.put(("interrupted", self.control_revision))
+            return True
+        if kind == "input.withdrawn":
+            if data.get("control_revision") == self.control_revision:
+                self.ui_queue.put(("withdrawn", self.control_revision))
+            return True
+        if self.control_hold and kind in (
+            "tts.speak", "say", "ink.draw", "live.transcript", "live.activity", "live.unclear",
+            "computer.label.updated", "task.updated", "cursor.move", "touch.ripple", "error",
+        ):
+            return True
+        if kind == "live.activity" and data.get("who") == "user":
+            self.voice_hold = bool(data.get("active"))
+            if self.voice_hold:
+                self._cancel_navigation()
+                self.tts_player.stop()
+        if kind == "live.state" and not data.get("on"):
+            self.voice_hold = False
+        if kind == "live.unclear":
+            self.ui_queue.put(("unclear", True))
+            return True
+        if kind == "live.transcript" and data.get("role") == "user":
+            self.ui_queue.put(("draft", "" if data.get("final") else str(data.get("text") or "").strip()))
+            return True
+        return False
+
     async def _execute_frame_action(self, parsed, target, frames, frame_seq):
+        if self.input_blocked():
+            return False, "superseded"
         chain = self.navigation
         if parsed.verb == "nav":
             if not chain or self.live_on or self.stop_flag.is_set() or not self.allow_navigation:
@@ -236,6 +284,8 @@ class Client(ms.MiniSkydiveWindowsClient):
                         hwnd = desktop.point(*point)
                     except (ValueError, OSError, TypeError):
                         pass  # Optional targeting cannot fail the primary click.
+        if self.input_blocked():
+            return False, "superseded"
         result = await super()._execute_frame_action(parsed, target, frames, frame_seq)
         if result[0] and hwnd and chain is self.navigation:
             try:
@@ -268,6 +318,7 @@ class Client(ms.MiniSkydiveWindowsClient):
 
     def apply(self):
         if self.ws_url and self.out_queue is not None:
+            self._post_net("json", {"type": "client.state", "data": {"duplex_fast": self.allow_navigation}})
 
             def later():
                 self._hydrate_saved_settings_to_backend()
@@ -376,10 +427,21 @@ class Client(ms.MiniSkydiveWindowsClient):
         self._wake_live_event()
         return self._post_net("json", {"type": "live.start" if value else "live.stop", "data": {}})
 
-    def stop(self):
+    def interrupt(self, scope="replace"):
+        self.control_hold = True
+        self.control_revision += 1
         self._cancel_navigation()
         self.tts_player.stop()
-        self._post_net("json", {"type": "computer.input.nack", "data": {"scope": "user"}})
+        revision = self.control_revision
+        if self._post_net("json", {"type": "computer.input.nack", "data": {
+            "scope": scope, "control_revision": revision,
+        }}):
+            return revision
+        self.control_hold = False
+        return None
+
+    def stop(self):
+        return self.interrupt("user")
 
     def close(self):
         self._cancel_navigation()

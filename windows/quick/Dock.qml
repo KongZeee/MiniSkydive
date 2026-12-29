@@ -15,9 +15,13 @@ Window {
     property bool pending: false
     property bool opening: false
     property bool taskBusy: false
-    property bool busy: pending || taskBusy
+    property bool handingOff: false
+    property bool busy: pending || taskBusy || handingOff || hearing
     property bool live: false
     property bool hearing: false
+    property bool transcribing: false
+    property string voiceDraft: ""
+    readonly property bool redirecting: busy && entry.text.trim().length>0 && !entry.inputMethodComposing
     property bool online: false
     property string phase: ""
     property real taskStart: 0
@@ -35,6 +39,12 @@ Window {
         }
     }
     function phaseText() {
+        if (handingOff) return t("正在切换指令…","Switching tasks…")
+        if (hearing) {
+            if (voiceDraft.length) return voiceDraft
+            if (transcribing) return t("正在识别…","Transcribing…")
+            return taskBusy ? t("已暂停，正在听…","Paused · listening…") : t("正在听…","Listening…")
+        }
         if (opening) return t("正在本机打开目标…","Opening on this PC…")
         if (pending) return t("正在启动本地服务…","Starting local service…")
         if (phase==="Local") return t("正在切换应用…","Switching apps…")
@@ -80,8 +90,7 @@ Window {
     }
     function restoreTask(txt) {entry.text=txt;entry.forceActiveFocus()}
     function attempt() {
-        if (busy) {bridge.action("stop");return}
-        if (entry.text.trim().length && bridge.submit(entry.text.trim()))entry.clear()
+        if (!entry.inputMethodComposing && entry.text.trim().length && bridge.submit(entry.text.trim()))entry.clear()
     }
     function sample(){
         live=true; hearing=true; online=true
@@ -107,7 +116,10 @@ Window {
         function onChanged(kind,v) {
             switch(kind){
             case "system_light":dock.systemLight=v;break
-            case "live_state": dock.live=!!v.on; dock.hearing=false;break
+            case "live_state": dock.live=!!v.on; dock.hearing=dock.transcribing=false;dock.voiceDraft="";break
+            case "draft": if(dock.live)dock.voiceDraft=String(v);break
+            case "handoff":dock.handingOff=v;break
+            case "withdrawn":dock.taskBusy=dock.recent.some(function(e){return e.state==="active"});break
             case "settings":dock.cfg=v; if(!dock.cfg.virtual_cursor)marks.hideCursor();break
             case "history":dock.recent=v;break
             case "session_started":dock.online=true;break
@@ -138,7 +150,9 @@ Window {
             case "say":case "uipi_warn":dock.note(v);break
             case "status":
                 var label=String(v[0]).toLowerCase()
-                dock.hearing=label==="hearing"
+                dock.transcribing=dock.live && label==="transcribing"
+                dock.hearing=dock.live && (label==="hearing" || dock.transcribing)
+                if(!dock.hearing)dock.voiceDraft=""
                 if (["thinking","planning","working","search","action","tool"].indexOf(label)>=0) {
                     dock.taskBusy=true
                     dock.phase=(v[1]!==v[0]) ? String(v[1]):""
@@ -154,7 +168,9 @@ Window {
                 break
             case "cursor":if(dock.cfg.virtual_cursor)marks.moveAt(v[0],v[1],v[2]);break
             case "ripple":if(dock.cfg.virtual_cursor)marks.pulse(v[0],v[1]);break
-            case "stop":dock.opening=dock.pending=dock.taskBusy=dock.hearing=false;dock.phase="";marks.clearAll();annotations.clearAll();reply.hide();break
+            case "stop":
+                dock.opening=dock.pending=dock.taskBusy=dock.hearing=dock.transcribing=dock.handingOff=false
+                dock.voiceDraft=dock.phase="";marks.clearAll();annotations.clearAll();reply.hide();break
             case "clear":marks.clearAll();annotations.clearAll();reply.hide();break
             }
         }
@@ -203,9 +219,8 @@ Window {
         AbstractButton {
             id: mic
             objectName:"mic"
-            readonly property string stateKey: dock.pending ? "st_connecting" :
-                dock.busy ? "st_working" : !dock.live ? "st_paused" :
-                dock.hearing ? "st_hearing" : "st_listening"
+            readonly property string stateKey: dock.hearing ? "st_hearing" : dock.pending ? "st_connecting" :
+                dock.busy ? "st_working" : !dock.live ? "st_paused" : "st_listening"
             readonly property color statusColor: !dock.live ? dock.sub : dock.hearing || dock.busy ? "#c6faff" : "#adffe0"
             Layout.preferredWidth:dock.glass ? statusLabel.width+44 : 46
             Layout.preferredHeight:dock.glass ? 36 : 46
@@ -284,7 +299,7 @@ Window {
                 layer.effect:InkShadow {}
                 selectionColor:"#446aff";selectedTextColor:"white"
                 selectByMouse:true
-                onAccepted:if(!dock.busy)dock.attempt()
+                onAccepted:dock.attempt()
             }
             GlassInk {
                 id:prompt; x:-4; chinese:dock.cn
@@ -302,7 +317,8 @@ Window {
                 layer.enabled:dock.clearMaterial && visible
                 layer.effect:InkShadow {}
                 font:entry.font;color:dock.busy||dock.live?dock.accent:dock.sub
-                elide:Text.ElideRight;textFormat:Text.PlainText
+                elide:dock.hearing && dock.voiceDraft.length ? Text.ElideLeft : Text.ElideRight
+                textFormat:Text.PlainText
                 text:dock.busy?dock.phaseText():
                      dock.glass?(dock.live ? dock.t("向 MiniSkydive 提问，或直接说话…","Ask MiniSkydive, or just speak…"):
                         dock.t("语音已暂停，仍可输入指令…","Voice paused. Type a request…")):
@@ -333,7 +349,7 @@ Window {
         }
         Rectangle {
             objectName:"waitBadge"
-            visible:dock.busy
+            visible:dock.busy && !dock.redirecting
             Layout.preferredWidth:58; Layout.preferredHeight:26; Layout.rightMargin:6
             radius:13; color:dock.light?"#160054bb":"#3f0b2335"
             Text {
@@ -346,12 +362,19 @@ Window {
             }
         }
         Tool {
+            id:redirectButton;objectName:"redirect";visible:dock.redirecting
+            glyph:"send";ink:"white";tinted:true;fill:"#276deb";Layout.rightMargin:5
+            tip:dock.t("改用这条指令 · Enter","Replace task · Enter")
+            background:Rectangle{radius:width/2;color:redirectButton.fill}
+            onClicked:dock.attempt()
+        }
+        Tool {
             id:sendButton;objectName:"send"
             visible:dock.busy || entry.text.trim().length>0; glyph:dock.busy?"stop":"send"
             tip:dock.busy?dock.t("停止任务 · Esc","Stop · Esc"):dock.t("发送 · Enter","Send · Enter")
             ink:"white";tinted:true;fill:dock.busy?"#e54c61":"#276deb"
             background:Rectangle{radius:width/2;color:sendButton.fill}
-            onClicked:dock.attempt()
+            onClicked:dock.busy?bridge.action("stop"):dock.attempt()
         }
         Rectangle {Layout.preferredHeight:23;Layout.preferredWidth:1;Layout.leftMargin:5;Layout.rightMargin:6;color:dock.light?"#30081530":"#42b2caef"}
         Tool {glyph:"clear";tip:dock.t("清除标注","Clear annotations");ink:dock.sub; onClicked:bridge.action("clear")

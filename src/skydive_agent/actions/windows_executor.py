@@ -19,11 +19,12 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import webbrowser
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from PIL import Image
 
@@ -1127,6 +1128,11 @@ class WindowsExecutor:
         self.app_open_wait_ms = app_open_wait_ms
         self.coord_space = coord_space
         self.display_target = display_target
+        self.input_cancelled: Callable[[], bool] | None = None
+
+    def _check_input(self, cancelled: threading.Event | None = None) -> None:
+        if (cancelled is not None and cancelled.is_set()) or (self.input_cancelled and self.input_cancelled()):
+            raise InterruptedError("superseded")
 
     def _send_inputs(self, items: list[_INPUT]) -> None:
         if not items or sys.platform != "win32":
@@ -1214,7 +1220,10 @@ class WindowsExecutor:
         pbounds = self._resolve_target_bounds(frame)
         return map_windows_coords(rx, ry, frame=frame, primary_bounds=pbounds, coord_space=self.coord_space)
 
-    def _exec_win32_sync(self, cmd: ActionCommand, frame: ScreenFrame | None) -> None:
+    def _exec_win32_sync(
+        self, cmd: ActionCommand, frame: ScreenFrame | None, cancelled: threading.Event | None = None,
+    ) -> None:
+        self._check_input(cancelled)
         enable_windows_dpi_awareness()
         verb = cmd.verb.lower()
         pbounds = self._resolve_target_bounds(frame)
@@ -1236,9 +1245,11 @@ class WindowsExecutor:
             allowed, reason = check_windows_uipi_target(tx, ty)
             if not allowed:
                 raise WindowsUIPIError(reason)
+            self._check_input(cancelled)
 
         if verb == "move":
             px, py = _pt(cmd.args["x"], cmd.args["y"])
+            self._check_input(cancelled)
             self._move_abs(px, py)
             return
 
@@ -1254,9 +1265,11 @@ class WindowsExecutor:
                 down_f, up_f = MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP
             else:
                 down_f, up_f = MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP
+            self._check_input(cancelled)
             self._send_inputs([self._mouse_input(down_f), self._mouse_input(up_f)])
             if verb == "double_click":
                 time.sleep(0.035)
+                self._check_input(cancelled)
                 self._send_inputs([self._mouse_input(down_f), self._mouse_input(up_f)])
             return
 
@@ -1264,6 +1277,7 @@ class WindowsExecutor:
             px, py = _pt(cmd.args["x"], cmd.args["y"])
             _guard_uipi(px, py)
             self._move_abs(px, py)
+            self._check_input(cancelled)
             self._send_inputs([self._mouse_input(MOUSEEVENTF_LEFTDOWN)])
             return
 
@@ -1280,10 +1294,12 @@ class WindowsExecutor:
             _guard_uipi(x1, y1)
             self._move_abs(x1, y1)
             time.sleep(0.015)
+            self._check_input(cancelled)
             self._send_inputs([self._mouse_input(MOUSEEVENTF_LEFTDOWN)])
             try:
                 steps = 14
                 for i in range(1, steps + 1):
+                    self._check_input(cancelled)
                     t = i / float(steps)
                     ix = int(round(x1 + (x2 - x1) * t))
                     iy = int(round(y1 + (y2 - y1) * t))
@@ -1323,9 +1339,11 @@ class WindowsExecutor:
                 _guard_uipi(int(round(pts[0][0])), int(round(pts[0][1])))
                 self._move_abs(int(round(pts[0][0])), int(round(pts[0][1])))
                 time.sleep(0.015)
+                self._check_input(cancelled)
                 self._send_inputs([self._mouse_input(MOUSEEVENTF_LEFTDOWN)])
                 try:
                     for fx, fy in pts[1:]:
+                        self._check_input(cancelled)
                         ax, ay = normalize_to_win32_absolute(int(round(fx)), int(round(fy)), vbounds)
                         self._send_inputs([self._mouse_input(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, ax, ay)])
                         time.sleep(0.006)
@@ -1350,6 +1368,7 @@ class WindowsExecutor:
                 ticks = scroll_pixels_to_ticks(dx)
                 events.append(self._mouse_input(MOUSEEVENTF_HWHEEL, data=(ticks if dx > 0 else -ticks) * WHEEL_DELTA))
             if events:
+                self._check_input(cancelled)
                 self._send_inputs(events)
             return
 
@@ -1359,6 +1378,7 @@ class WindowsExecutor:
             events = self._unicode_inputs(text)
             # Chunk into batches of 64 events so large text pastes never overflow UIPI input queue
             for idx in range(0, len(events), 64):
+                self._check_input(cancelled)
                 self._send_inputs(events[idx : idx + 64])
                 if idx + 64 < len(events):
                     time.sleep(0.008)
@@ -1376,11 +1396,13 @@ class WindowsExecutor:
                 if vk is not None:
                     vks.append(vk)
             if not vks and len(raw_keys) == 1:
+                self._check_input(cancelled)
                 self._send_inputs(self._unicode_inputs(raw_keys[0]))
                 return
             pressed: list[int] = []
             try:
                 for vk in vks:
+                    self._check_input(cancelled)
                     self._send_inputs([self._vk_input(vk, up=False)])
                     pressed.append(vk)
                     time.sleep(0.006)
@@ -1405,13 +1427,14 @@ class WindowsExecutor:
                 await asyncio.sleep(self.app_open_wait_ms / 1000.0)
             return
 
-        target: str | None = shutil.which(mapped)
-        if not target and not mapped.lower().endswith(".exe"):
-            target = shutil.which(mapped + ".exe")
-        if not target:
-            target = _find_windows_shortcut(mapped) or _find_windows_shortcut(cleaned)
+        def resolve():
+            target = shutil.which(mapped)
+            if not target and not mapped.lower().endswith(".exe"):
+                target = shutil.which(mapped + ".exe")
+            return target or _find_windows_shortcut(mapped) or _find_windows_shortcut(cleaned) or mapped
 
-        launch_target = target or mapped
+        launch_target = await asyncio.to_thread(resolve) if self.input_cancelled else resolve()
+        self._check_input()
         if hasattr(os, "startfile"):
             os.startfile(launch_target)  # type: ignore[attr-defined]
         else:
@@ -1446,6 +1469,7 @@ class WindowsExecutor:
                 simulated=False,
             )
         try:
+            self._check_input()
             if verb == "wait":
                 ms = max(0, min(2_000, int(cmd.args.get("ms", 200))))
                 await asyncio.sleep(ms / 1000.0)
@@ -1456,7 +1480,19 @@ class WindowsExecutor:
             if verb == "open_url":
                 await self._open_url(str(cmd.args.get("text", "")))
                 return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0)
-            await asyncio.to_thread(self._exec_win32_sync, cmd, frame)
+            if self.input_cancelled is None:
+                await asyncio.to_thread(self._exec_win32_sync, cmd, frame)
+            else:
+                # asyncio cancellation alone cannot stop a thread. Join it after signalling
+                # so key-up / mouse-up in its finally blocks finish before the next owner.
+                cancelled = threading.Event()
+                worker = asyncio.create_task(asyncio.to_thread(self._exec_win32_sync, cmd, frame, cancelled))
+                try:
+                    await asyncio.shield(worker)
+                except asyncio.CancelledError:
+                    cancelled.set()
+                    await asyncio.gather(worker, return_exceptions=True)
+                    raise
             return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0)
         except Exception as exc:
             return ActionResult(

@@ -37,7 +37,9 @@ from ..actions.executor import (
     normalize_device_target,
 )
 from ..actions.parser import match_instant_clear, match_instant_partial_prep
+from ..agent.duplex import LocalEndpoint, is_stop_request, recheck_short_stop
 from ..agent.runtime import SkyDiveRuntime, _OVERLAY_VERBS
+from ..audio.vad import SileroVAD
 from ..context.history_store import HistoryStore, frame_retention_from_config
 from ..llm.realtime_bridge import RealtimeSessionBridge, resolve_realtime_provider
 from ..types import ActionCommand, ActionResult, EngineEvent, ScreenFrame
@@ -332,6 +334,9 @@ class _SkydiveWireExecutor:
                 display_target=cfg_a.display_target,
             )
             self._alt_executors[key] = ex
+        if target == "windows" and self._session.runtime.duplex_control and hasattr(ex, "input_cancelled"):
+            rt = self._session.runtime
+            ex.input_cancelled = lambda: rt._cancel_event.is_set() or not rt._resume_event.is_set()
         return ex
 
     async def execute(self, cmd: ActionCommand, frame: ScreenFrame | None) -> ActionResult:
@@ -384,6 +389,7 @@ class _SkydiveWireExecutor:
             await self._session.emit("say", text=f"Opening {app_name}")
             if self._session.mode == "dry-run":
                 return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0, simulated=True)
+            await self._session.runtime.wait_for_dispatch()
             res = await self._local_executor().execute(cmd, frame)
             return res
 
@@ -393,6 +399,7 @@ class _SkydiveWireExecutor:
             await self._session.emit("say", text=f"Opening {url[:60]}")
             if self._session.mode == "dry-run":
                 return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0, simulated=True)
+            await self._session.runtime.wait_for_dispatch()
             res = await self._local_executor().execute(cmd, frame)
             return res
 
@@ -430,6 +437,7 @@ class _SkydiveWireExecutor:
                     )
             if self._session.mode == "dry-run":
                 return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0, simulated=True)
+            await self._session.runtime.wait_for_dispatch()
             return await self._local_executor().execute(cmd, use_frame)
 
         # Android phone target (ADB) or headless/WebConsole session without an App ScreenCaptureKit stream:
@@ -458,6 +466,7 @@ class _SkydiveWireExecutor:
                         nx=max(0.0, min(1.0, float(cmd.args["x2"]) / frame.width)),
                         ny=max(0.0, min(1.0, float(cmd.args["y2"]) / frame.height)),
                     )
+            await self._session.runtime.wait_for_dispatch()
             return await self._local_executor().execute(cmd, frame)
 
         use_frame = self._session.latest_app_frame or frame
@@ -592,6 +601,10 @@ class SkydiveAppSession:
         self._asr_in_flight: int = 0
         self._utterance_gen: int = 0
         self._speech_cancel_gen: int = 0
+        self._ignore_voice_tail = False
+        self._local_endpoint = LocalEndpoint()
+        self._text_ticket: tuple[int, int] | None = None
+        self._hearing = False
         self._early_dispatch_tasks: set[asyncio.Task[Any]] = set()
         self._partial_asr_task: asyncio.Task[Any] | None = None
         self._last_partial_text: str = ""
@@ -951,6 +964,8 @@ class SkydiveAppSession:
             await self.ws.send_text(payload)
 
     async def set_label(self, label: str, detail: str | None = None) -> None:
+        if self._hearing and label not in ("Hearing", "Transcribing"):
+            return  # A late action/wait event must not obscure the live draft.
         if label != self.status_label or detail != self.status_detail:
             self.status_label = label
             self.status_detail = detail
@@ -960,6 +975,7 @@ class SkydiveAppSession:
             await self.emit("computer.label.updated", **d)
 
     async def request_cmd(self, cmd_id: str, item: dict[str, Any], *, timeout: float = 30.0) -> dict[str, Any] | None:
+        await self.runtime.wait_for_dispatch()
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[Any] = loop.create_future()
         self._pending[cmd_id] = fut
@@ -1144,7 +1160,8 @@ class SkydiveAppSession:
         # If an early-action preparatory step from THIS utterance is nearly done, let it land cleanly
         # (up to 0.6s) so its newly opened app/frame is ready for the final utterance.
         if (
-            self.runtime._state == "early_acting"
+            not self.runtime.duplex_control
+            and self.runtime._state == "early_acting"
             and self.runtime._active_task is not None
             and not self.runtime._active_task.done()
         ):
@@ -1185,6 +1202,7 @@ class SkydiveAppSession:
         if self._realtime_active() and source != "voice":
             await self._ensure_realtime_bridge().submit_text(goal)
             return
+        self.runtime.live_fast_action = self.live_on and self.client_state.get("duplex_fast") is True
         self._task_serial += 1
         tid = str(self._task_serial)
         self._active_task_id = tid
@@ -1203,14 +1221,34 @@ class SkydiveAppSession:
             t.cancel()
         self._partial_asr_task = None
 
-    def _discard_pending_speech(self) -> None:
+    def _invalidate_transcripts(self) -> None:
         self._speech_cancel_gen += 1
-        self._utterance_gen += 1
+        self._local_endpoint.clear()
         self._cancel_partial_asr()
-        self._ptt_audio.clear()
-        self.runtime.vad.reset()
         for task in self._asr_tasks | self._early_dispatch_tasks:
-            task.cancel()
+            if task is not asyncio.current_task():
+                task.cancel()
+
+    def _discard_pending_speech(self) -> None:
+        self._hearing = False
+        self._invalidate_transcripts()
+        self._utterance_gen += 1
+        self._ptt_audio.clear()
+        # If typing takes over mid-sentence, discard the remainder through its real VAD end.
+        self._ignore_voice_tail = self.runtime.duplex_control and self.live_on and self.runtime.vad.in_speech
+        if not self._ignore_voice_tail:
+            self.runtime.vad.reset()
+
+    async def _voice_stop(self, *, unclear: bool = False) -> None:
+        self._hearing = False
+        self._watch_paused_by_escape = True
+        self._pending_asr_elapsed_ms = None
+        await self.interrupt_tts("voice_stop")
+        await self.runtime.stop_current(reason="user_stop")
+        await self._close_active_tasks("stopped", outcome="cancelled", reason="voice_stop")
+        if unclear:
+            await self.emit("live.unclear")
+        await self.set_label("Listening" if self.live_on else "Idle")
 
     def _spawn_partial_asr_job(self, pcm16k: bytes, gen: int) -> None:
         if self._partial_asr_task is not None and not self._partial_asr_task.done():
@@ -1221,7 +1259,7 @@ class SkydiveAppSession:
         async def _run_partial() -> None:
             try:
                 asr_ev = await self.runtime.asr.transcribe(pcm16k, 16000)
-                if gen != self._utterance_gen or not self.runtime.vad.in_speech:
+                if cancel_gen != self._speech_cancel_gen or gen != self._utterance_gen or not self.runtime.vad.in_speech:
                     return
                 partial = asr_ev.text.strip()
                 if not partial or _is_voice_filler(partial) or partial == self._last_partial_text:
@@ -1229,6 +1267,9 @@ class SkydiveAppSession:
                 self._last_partial_text = partial
                 print(f"[ASR PARTIAL] {asr_ev.elapsed_ms:.0f}ms -> {partial!r}", flush=True)
                 await self.emit("live.transcript", role="user", text=partial, final=False)
+                if self.runtime.duplex_control:
+                    # Drafts are UI feedback only. Never click, type or start a paid request on a prefix.
+                    return
 
                 cleaned_len = len(partial.strip("。，！？,.!?…~～、 "))
                 cfg_a = self.runtime.cfg.agent
@@ -1277,28 +1318,52 @@ class SkydiveAppSession:
         self._partial_asr_task = t
 
     def _spawn_asr_job(self, pcm16k: bytes) -> None:
+        predicted = self._local_endpoint.take(pcm16k)
+        if self.runtime.duplex_control:
+            self._invalidate_transcripts()
         self._asr_in_flight += 1
         cancel_gen = self._speech_cancel_gen
 
         async def _run() -> None:
             try:
-                asr_ev = await self.runtime.asr.transcribe(pcm16k, 16000)
+                asr_ev = await predicted if predicted is not None else None
+                if asr_ev is None or len(asr_ev.text.strip("。，！？,.!?…~～、 ")) < 2:
+                    asr_ev = await self.runtime.asr.transcribe(pcm16k, 16000)
                 if cancel_gen != self._speech_cancel_gen:
                     return
+                if self.runtime.duplex_control and self.live_on and not self.runtime.is_idle:
+                    asr_ev = await recheck_short_stop(self.runtime.asr, self.runtime.vad, pcm16k, asr_ev)
+                    if cancel_gen != self._speech_cancel_gen:
+                        return
                 transcript = asr_ev.text.strip()
                 print(f"[ASR] {asr_ev.elapsed_ms:.0f}ms -> {transcript!r}", flush=True)
-                if transcript and not _is_voice_filler(transcript):
+                if self.runtime.duplex_control and is_stop_request(transcript):
+                    await self.emit("live.transcript", role="user", text=transcript, final=True)
+                    if cancel_gen == self._speech_cancel_gen:
+                        await self._voice_stop()
+                elif transcript and not _is_voice_filler(transcript):
                     self._pending_asr_elapsed_ms = float(asr_ev.elapsed_ms)
                     await self.emit("live.transcript", role="user", text=transcript, final=True)
                     if cancel_gen == self._speech_cancel_gen:
+                        self._hearing = False
                         await self._start_task(transcript, source="voice")
                 else:
                     if transcript:
                         print(f"[ASR] Ignored filler noise: {transcript!r}", flush=True)
+                    if self.runtime.duplex_control and not self.runtime.is_idle and not _CJK_OR_LATIN_RE.search(transcript):
+                        await self._voice_stop(unclear=True)
+                        return
+                    self._hearing = False
                     self.runtime.set_soft_pause(False)
-                    await self.set_label("Listening" if self.live_on else "Idle")
+                    if self.runtime.duplex_control and not self.runtime.is_idle:
+                        await self.set_label("Working", "Action")
+                    else:
+                        await self.set_label("Listening" if self.live_on else "Idle")
             except Exception as exc:
                 if cancel_gen != self._speech_cancel_gen:
+                    return
+                if self.runtime.duplex_control:
+                    await self._voice_stop(unclear=True)
                     return
                 self.runtime.set_soft_pause(False)
                 print(f"[ASR ERROR] {exc}", flush=True)
@@ -1371,7 +1436,15 @@ class SkydiveAppSession:
                 ):
                     return
                 for ev in self.runtime.vad.feed(pcm16k):
+                    if self._ignore_voice_tail:
+                        if ev.kind == "speech_end":
+                            self._ignore_voice_tail = False
+                        continue
                     if ev.kind == "speech_start":
+                        if self.runtime.duplex_control:
+                            self._hearing = True
+                            self.runtime.set_soft_pause(True)
+                            self._invalidate_transcripts()
                         await self.interrupt_tts("voice_barge_in")
                         self._utterance_gen += 1
                         self._last_partial_text = ""
@@ -1385,7 +1458,7 @@ class SkydiveAppSession:
                         if self.runtime._state in ("running", "watching"):
                             self.runtime.set_soft_pause(True)
                         await self.emit("live.activity", who="user", active=True)
-                        await self.set_label("Listening")
+                        await self.set_label("Hearing" if self.runtime.duplex_control else "Listening")
                     elif ev.kind == "speech_partial":
                         self._spawn_partial_asr_job(ev.pcm, self._utterance_gen)
                     elif ev.kind == "speech_end":
@@ -1393,7 +1466,14 @@ class SkydiveAppSession:
                         self._cancel_partial_asr()
                         print(f"[VAD] speech_end duration={ev.duration_ms:.0f}ms bytes={len(ev.pcm)}", flush=True)
                         await self.emit("live.activity", who="user", active=False)
+                        if self.runtime.duplex_control:
+                            await self.set_label("Transcribing")
                         self._spawn_asr_job(ev.pcm)
+                if (
+                    self.runtime.duplex_control and not self._ignore_voice_tail
+                    and self.runtime.cfg.asr.mode == "local" and self.runtime.cfg.vad.sample_rate == 16000
+                ):
+                    self._local_endpoint.prepare(self.runtime.vad, self.runtime.asr)
             else:
                 if len(self._ptt_audio) + len(payload) <= 24000 * 2 * 120:
                     self._ptt_audio.extend(payload)
@@ -1455,6 +1535,14 @@ class SkydiveAppSession:
                 self.client_capabilities = {str(c) for c in caps if isinstance(c, str)}
             self.runtime.track_action_wait = "action_wait" in self.client_capabilities
             self.runtime.guarded_navigation = "guarded_navigation" in self.client_capabilities
+            self.runtime.duplex_control = (
+                "duplex_control" in self.client_capabilities and self._resolved_target() == "windows"
+            )
+            vad = self.runtime.vad
+            if self.runtime.duplex_control and self.runtime.cfg.asr.mode == "local" and isinstance(vad, SileroVAD):
+                vad.lookback_ms = 96
+                if vad.cfg.start_ms == 90:
+                    vad.cfg.start_ms = 64
             self.runtime.reflector.response_timeout_s = (
                 self.runtime.cfg.llm.timeout_s if self.runtime.track_action_wait else None
             )
@@ -1598,6 +1686,19 @@ class SkydiveAppSession:
         if etype == "input.text.append":
             text = str(d.get("text") or "").strip()
             if text:
+                if self.runtime.duplex_control:
+                    # The replacement was submitted BEFORE its screenshot was taken.
+                    # Speech detected in that gap is newer, even if the text arrives last.
+                    ticket = self._text_ticket
+                    if ticket and ticket[0] == d.get("control_revision"):
+                        self._text_ticket = None
+                        if ticket[1] != self._speech_cancel_gen:
+                            await self.emit("input.withdrawn", control_revision=ticket[0])
+                            return
+                    self._discard_pending_speech()
+                    if is_stop_request(text):
+                        await self._voice_stop()
+                        return
                 self.runtime.guarded_navigation = (
                     "guarded_navigation" in self.client_capabilities and d.get("guarded_navigation") is True
                 )
@@ -1624,6 +1725,7 @@ class SkydiveAppSession:
         if etype == "live.start":
             self.live_on = True
             self._watch_paused_by_escape = False
+            self._ignore_voice_tail = False
             self.runtime.vad.reset()
             if hasattr(self.runtime.asr, "prewarm"):
                 asyncio.create_task(self._prewarm_asr())
@@ -1654,7 +1756,9 @@ class SkydiveAppSession:
             self._discard_pending_speech()
             if self._realtime is not None:
                 await self._realtime.cancel_current(reason="live_stop")
-            if self.runtime._state == "watching":
+            if self.runtime._state == "watching" or (
+                self.runtime.duplex_control and not self.runtime._resume_event.is_set()
+            ):
                 await self.runtime.stop_current(reason="live_stop")
             await self.emit("live.state", on=False)
             await self.set_label("Idle")
@@ -1677,18 +1781,25 @@ class SkydiveAppSession:
             return
 
         if etype == "computer.input.nack":
+            revision = d.get("control_revision")
+            duplex = "duplex_control" in self.client_capabilities and isinstance(revision, int)
+            replacing = duplex and d.get("scope") == "replace"
+            if self.runtime.duplex_control:
+                self.runtime.set_soft_pause(True)
+            self._discard_pending_speech()
+            self._text_ticket = (revision, self._speech_cancel_gen) if replacing and self.live_on else None
             if self._tts_synth_task is not None and not self._tts_synth_task.done():
                 self._tts_synth_task.cancel()
                 await asyncio.gather(self._tts_synth_task, return_exceptions=True)
             self._tts_synth_task = None
-            self._discard_pending_speech()
             scope = str(d.get("scope", "user"))
             await self.interrupt_tts(f"nack:{scope}")
             self._watch_paused_by_escape = True
             if self._realtime is not None:
                 await self._realtime.cancel_current(reason=f"nack:{scope}")
-            await self.runtime.stop_current(reason=f"nack:{scope}")
-            await self._close_active_tasks("stopped", outcome="cancelled", reason=f"nack:{scope}")
+            reason = "superseded_by_new_input" if replacing else f"nack:{scope}"
+            await self.runtime.stop_current(reason=reason)
+            await self._close_active_tasks("stopped", outcome="superseded" if replacing else "cancelled", reason=reason)
             if scope == "escape":
                 if self.live_on:
                     self.live_on = False
@@ -1697,6 +1808,9 @@ class SkydiveAppSession:
                 await self.set_label("Paused")
             else:
                 await self.set_label("Listening" if self.live_on else "Idle")
+            if duplex:
+                # This ordered ack follows all old task events and precedes the next command.
+                await self.emit("input.interrupted", control_revision=revision)
             return
 
         if etype in ("task.activate", "task.dismiss", "task.finish"):
@@ -1887,6 +2001,7 @@ class SkydiveAppSession:
     def _on_global_esc(self, is_double: bool) -> None:
         """Called on the asyncio loop when the global monitor detects Escape."""
         busy = (not self.runtime.is_idle) or (self._asr_in_flight > 0) or self._is_tts_speaking()
+        busy = busy or (self.runtime.duplex_control and self.runtime.vad.in_speech)
         if not busy and not is_double:
             return
         print(f"[ESC] Physical {'double-' if is_double else ''}Esc detected -> stopping immediately", flush=True)
@@ -1894,11 +2009,15 @@ class SkydiveAppSession:
 
     async def _handle_global_esc(self, is_double: bool) -> None:
         self._watch_paused_by_escape = True
-        await self.interrupt_tts("user_esc")
+        if self.runtime.duplex_control:
+            self.runtime.set_soft_pause(True)
         self._discard_pending_speech()
+        await self.interrupt_tts("user_esc")
         if self._realtime is not None:
             await self._realtime.cancel_current(reason="user_esc")
         await self.runtime.stop_current(reason="user_esc")
+        if self.runtime.duplex_control:
+            await self.emit("live.activity", who="user", active=False)
         await self._close_active_tasks("stopped", outcome="cancelled", reason="user_double_esc" if is_double else "user_esc")
         if is_double:
             if self.live_on:

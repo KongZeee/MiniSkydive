@@ -598,8 +598,8 @@ Window {
                 Page {
                     Head{text:panel.t("操作设备","Control target")}
                     Rail {id:device;options:["Windows","Android · ADB"]}
-                    Toggle{id:quickPlan;visible:!device.selected;text:panel.t("加速文字任务和连续导航","Speed up typed tasks and navigation")}
-                    Foot{visible:quickPlan.visible && quickPlan.checked;text:panel.t("语音暂停时，模型可一次规划多步。只连续选择你点名的标签、列表项和树节点，切换窗口时停止。","With voice paused, Quick can select named tabs, list and tree items in sequence. Changing windows stops the sequence.")}
+                    Toggle{id:quickPlan;visible:!device.selected;text:panel.t("加速指令和连续导航","Speed up actions and navigation")}
+                    Foot{visible:quickPlan.visible && quickPlan.checked;text:panel.t("独立指令优先使用最新画面，改口时保留上下文。语音暂停时可连续选择点名的标签、列表项和树节点，切换窗口时停止。","Standalone actions prioritize the latest screen. Corrections keep context. With voice paused, named tabs and list or tree items can be selected in sequence until the window changes.")}
                     Toggle{id:localApps;visible:!device.selected;text:panel.t("在本机打开或切换常用应用","Open or switch supported apps locally")}
                     Foot{visible:localApps.checked && !device.selected;text:panel.t("语音暂停时，输入「打开微信」等单条指令可直接执行，无需模型。","When voice is paused, typed commands like “Open Calculator” run without a model.")}
                     Toggle{id:localWorkflows;visible:localApps.checked && !device.selected;text:panel.t("在本机识别窗口文字并执行多步指令","Read windows and run multi-step commands locally")}

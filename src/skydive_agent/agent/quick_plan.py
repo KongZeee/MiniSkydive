@@ -30,6 +30,7 @@ Use an existing default destination when appropriate. Do not create folders unle
 For multiple items, count distinct verified results only. Escalate if progress is unclear."""
 
 _FOLLOW_UP = re.compile(
+    r"不对|改成|改为|换成|等等|等一下|算了|刚才说|改一下|先别|\b(?:actually|correction|rather|change that|wait)\b|"
     r"继续|接着|然后呢|接下来|上面|上述|刚才|刚刚|上回|上次|上一步|原来的|剩下|另外一个|下一个|"
     r"前者|后者|原样|同样|照旧|一样|重来|再来|再试|重试|重复|第二个|还是|依旧|之前|"
     r"这个|那个|这些|那些|它|他[们的]|她[们的]|刚[点选开]|^(?:再|也|还要|另外|换|按|照|跟|和|把这|把那)|"

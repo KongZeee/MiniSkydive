@@ -82,6 +82,8 @@ class SkyDiveRuntime:
         self.cfg = cfg or AppConfig()
         self.track_action_wait = False  # Opt in per session, never on the shared HTTP client.
         self.guarded_navigation = False
+        self.duplex_control = False
+        self.live_fast_action = False
         if history is not None:
             self.history: HistoryStore = history
         elif self.cfg.context.persistent_desktop_memory:
@@ -600,6 +602,14 @@ class SkyDiveRuntime:
             self._resume_event.clear()
         else:
             self._resume_event.set()
+
+    async def wait_for_dispatch(self) -> None:
+        """Recheck after awaited hooks, just before a side effect. Stop wakes and cancels the worker."""
+        if self.duplex_control:
+            while not self._resume_event.is_set():
+                await self._resume_event.wait()
+            if self._cancel_event.is_set():
+                raise asyncio.CancelledError
 
     def _drop_queued_partial(self) -> None:
         """Forget a queued partial and cancel its re-submission if that has not started a run yet."""
@@ -1173,7 +1183,14 @@ class SkyDiveRuntime:
         observe_inputs = quick_task and not self.cfg.agent.dry_run and not _TIMED_GOAL.search(goal)
         last_click = None
         last_change = "unknown"
-        compact_task = quick_task and independent(
+        # Live input can opt into a light first action without enabling chained navigation.
+        # Preserve text/rules and full visual history on corrections, references and verification.
+        live_candidate = (
+            self.duplex_control and self.live_fast_action and track_wait and source in ("text", "voice")
+            and not quick_plan and not instant_clear and not _NEEDS_EARLIER_VIEWS.search(goal)
+            and not getattr(self.llm, "_dedup_enabled", False)
+        )
+        standalone = (quick_task or live_candidate) and independent(
             goal,
             (
                 m["content"] for m in self.memory.messages(recent_visual_turns=0)
@@ -1181,6 +1198,8 @@ class SkyDiveRuntime:
                 and "user request (" in m["content"].lower()
             ),
         )
+        compact_task = quick_task and standalone
+        live_first = live_candidate and standalone
 
         def _detect_cycle(sigs: list[str]) -> int:
             """Return cycle length (1, 2, or 3) if recent actions are repeating/oscillating, else 0."""
@@ -1426,7 +1445,8 @@ class SkyDiveRuntime:
                     if compact_task and quick_plan and latest_attached is not None:
                         action_messages = compact_messages(fast_user_text, latest_attached, all_steps)
                     if action_messages is None:
-                        action_messages = self.memory.messages(recent_visual_turns=recent_visual_turns)
+                        visual_limit = 1 if live_first and step == 1 and latest_attached is not None else recent_visual_turns
+                        action_messages = self.memory.messages(recent_visual_turns=visual_limit)
 
                 if quick_plan:
                     # Keep the full planner and verifier prompts in memory. Only the
@@ -1469,7 +1489,9 @@ class SkyDiveRuntime:
                             await asyncio.gather(next_capture, return_exceptions=True)
                             next_capture = None
                             action_finished = None
-                        if not self._resume_event.is_set():
+                        if self.duplex_control:
+                            await self.wait_for_dispatch()
+                        elif not self._resume_event.is_set():
                             try:
                                 await asyncio.wait_for(self._resume_event.wait(), timeout=6.0)
                             except TimeoutError:
@@ -1545,6 +1567,7 @@ class SkyDiveRuntime:
                                 elapsed_ms=(time.perf_counter() - t_w0) * 1000.0,
                             )
                         else:
+                            await self.wait_for_dispatch()
                             res = await self.executor.execute(cmd, self._latest_frame)
                         if cmd.verb == "nav" and not res.ok:
                             nav_outcome = res.error or "nav_unverified"
@@ -1586,7 +1609,7 @@ class SkyDiveRuntime:
                         # Disarm the deadline before dispatching the first command.
                         async with asyncio.timeout(self.cfg.llm.timeout_s if track_wait else None) as deadline:
                             stream = self.llm.stream_fast_action
-                            if quick_task:
+                            if quick_task or (live_first and step == 1):
                                 stream = getattr(self.llm, "stream_quick_action", stream)
                             async for delta in stream(action_messages):
                                 if self._cancel_event.is_set():
@@ -2113,6 +2136,7 @@ class SkyDiveRuntime:
                         else:
                             assert bash_cmd is not None
                             await self._emit("bash.started", step=step, command=bash_cmd)
+                            await self.wait_for_dispatch()
                             bash_res = await run_safe_bash(
                                 bash_cmd,
                                 cwd=self.history.session_dir,
@@ -2215,6 +2239,7 @@ class SkyDiveRuntime:
                             say_text = str(say_cmd.args["text"])
                             await self._emit("assistant.reply", step=step, text=say_text)
                             await self._emit("action.emit", step=step, raw=say_cmd.raw, verb=say_cmd.verb, args=say_cmd.args)
+                            await self.wait_for_dispatch()
                             say_res = await self.executor.execute(say_cmd, post_frame or initial_frame)
                             await self._emit("action.result", step=step, **say_res.to_dict())
                             self.history.log_actions(step, say_cmd.raw, [say_res])

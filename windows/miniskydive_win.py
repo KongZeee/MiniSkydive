@@ -2149,11 +2149,28 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                             self.ui_queue.put(("display_bounds", frame.display_bounds))
                         return sent
 
+                    # A slow capture must not hold Stop/replace behind the text it superseded.
+                    # The regular client retains its original in-order sender.
+                    text_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+
+                    async def text_loop() -> None:
+                        while not self.stop_flag.is_set():
+                            payload = await text_queue.get()
+                            revision = payload["data"]["control_revision"]
+                            if revision != self.control_revision:
+                                continue
+                            await _upload_fresh_baseline()
+                            if revision == self.control_revision and not self.control_hold:
+                                await ws.send(json.dumps(payload))
+
                     async def sender_loop() -> None:
                         while not self.stop_flag.is_set():
                             kind, payload = await out_queue.get()
                             if kind == "json":
                                 if isinstance(payload, dict) and payload.get("type") == "input.text.append":
+                                    if "control_revision" in payload.get("data", {}) and hasattr(self, "control_revision"):
+                                        text_queue.put_nowait(payload)
+                                        continue
                                     await _upload_fresh_baseline()
                                 await ws.send(json.dumps(payload))
                             elif kind == "bytes":
@@ -2261,7 +2278,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                                 if not self.live_on or self.stop_flag.is_set():
                                     break
                                 try:
-                                    blk = max(256, int(round(rate_try * 0.04)))
+                                    blk = max(256, int(round(rate_try * getattr(self, "audio_block_s", 0.04))))
                                     with sd.RawInputStream(samplerate=rate_try, blocksize=blk, channels=1, dtype="int16", callback=cb):
                                         opened_rate = rate_try
                                         warned_unavailable = False
@@ -2289,11 +2306,55 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                                     self.ui_queue.put(("say", tr(resolve_language(self.ui_language_pref), "msg_mic_unavailable")))
                                 await asyncio.sleep(2.0)
 
+                    async def execute_commands(d: dict[str, Any]) -> None:
+                        results = []
+                        refresh = False
+                        for item in d.get("cmds") or []:
+                            if not isinstance(item, dict):
+                                item = {}
+                            cid = item.get("cmd_id", "")
+                            if getattr(self, "control_hold", False) or getattr(self, "voice_hold", False):
+                                results.append({"cmd_id": cid, "ok": False, "error": "superseded"})
+                                continue
+                            line = str(item.get("line", ""))
+                            # Wire lines from SkydiveAppSession are translated into frame pixels
+                            wire_norm = line.strip()
+                            if wire_norm.startswith("double "):
+                                wire_norm = "double_click " + wire_norm[7:]
+                            elif wire_norm.startswith("click ") and wire_norm.endswith(" right"):
+                                wire_norm = "right_click " + wire_norm[6:-6].strip()
+                            if wire_norm.startswith("nav ") and hasattr(self, "parse_navigation"):
+                                parsed = self.parse_navigation(wire_norm)
+                            else:
+                                parsed = _parse_wire_action(wire_norm, item.get("target"))
+                            # The session may finish with an empty message, which has no input to execute.
+                            ok = parsed is not None or wire_norm == 'done ""'
+                            err = None if ok else "unsupported_command"
+                            t_exec0 = time.perf_counter()
+                            if parsed is not None:
+                                frames.select_target(self.display_target)
+                                frame_seq = item.get("frame_seq", d.get("frame_seq", item.get("seq")))
+                                ok, err = await self._execute_frame_action(
+                                    parsed, item.get("target"), frames, frame_seq,
+                                )
+                                if err in ("stale_frame", "display_mismatch"):
+                                    refresh = True
+                            exec_ms = round((time.perf_counter() - t_exec0) * 1000.0, 1)
+                            results.append({"cmd_id": cid, "ok": ok, "error": err, "exec_ms": exec_ms, "at": time.time()})
+                        await ws.send(json.dumps({"type": "computer.command.results", "data": {"results": results}}))
+                        if refresh:
+                            await _upload_fresh_baseline()
+
+                    # Keep receiving microphone interrupts while one Windows command is
+                    # running. Acknowledgement of a handoff must wait for key releases.
+                    command_job: asyncio.Task[None] | None = None
                     tasks = [
                         asyncio.create_task(sender_loop()),
                         asyncio.create_task(screen_loop()),
                         asyncio.create_task(mic_loop()),
                     ]
+                    if hasattr(self, "control_revision"):
+                        tasks.append(asyncio.create_task(text_loop()))
                     try:
                         async for raw in ws:
                             if not isinstance(raw, str):
@@ -2301,6 +2362,14 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                             msg = json.loads(raw)
                             etype = msg.get("type", "")
                             d = msg.get("data") or {}
+                            if command_job is not None and (
+                                command_job.done() or etype in ("input.interrupted", "computer.commands")
+                                or (etype in ("live.activity", "live.state") and not d.get("active"))
+                            ):
+                                await command_job
+                                command_job = None
+                            if hasattr(self, "handle_control") and self.handle_control(etype, d):
+                                continue
                             if etype == "session.created":
                                 self.session_id = str(d.get("session") or "")
                                 # A new /v1/session starts empty: tasks still active from an earlier
@@ -2387,42 +2456,14 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                                         "data": {"request_id": req_id, "ok": False},
                                     }))
                             elif etype == "computer.commands":
-                                results = []
-                                refresh = False
-                                for item in d.get("cmds") or []:
-                                    if not isinstance(item, dict):
-                                        item = {}
-                                    cid = item.get("cmd_id", "")
-                                    line = str(item.get("line", ""))
-                                    # Wire lines from SkydiveAppSession are translated into frame pixels
-                                    wire_norm = line.strip()
-                                    if wire_norm.startswith("double "):
-                                        wire_norm = "double_click " + wire_norm[7:]
-                                    elif wire_norm.startswith("click ") and wire_norm.endswith(" right"):
-                                        wire_norm = "right_click " + wire_norm[6:-6].strip()
-                                    if wire_norm.startswith("nav ") and hasattr(self, "parse_navigation"):
-                                        parsed = self.parse_navigation(wire_norm)
-                                    else:
-                                        parsed = _parse_wire_action(wire_norm, item.get("target"))
-                                    # The session may finish with an empty message, which has no input to execute.
-                                    ok = parsed is not None or wire_norm == 'done ""'
-                                    err = None if ok else "unsupported_command"
-                                    t_exec0 = time.perf_counter()
-                                    if parsed is not None:
-                                        frames.select_target(self.display_target)
-                                        frame_seq = item.get("frame_seq", d.get("frame_seq", item.get("seq")))
-                                        ok, err = await self._execute_frame_action(
-                                            parsed, item.get("target"), frames, frame_seq,
-                                        )
-                                        if err in ("stale_frame", "display_mismatch"):
-                                            refresh = True
-                                    exec_ms = round((time.perf_counter() - t_exec0) * 1000.0, 1)
-                                    results.append({"cmd_id": cid, "ok": ok, "error": err, "exec_ms": exec_ms, "at": time.time()})
-                                await ws.send(json.dumps({"type": "computer.command.results", "data": {"results": results}}))
-                                if refresh:
-                                    await _upload_fresh_baseline()
+                                if hasattr(self, "handle_control"):
+                                    command_job = asyncio.create_task(execute_commands(d))
+                                else:
+                                    await execute_commands(d)
                     finally:
                         self.out_queue = None
+                        if command_job is not None:
+                            tasks.append(command_job)
                         for t in tasks:
                             t.cancel()
                         await asyncio.gather(*tasks, return_exceptions=True)

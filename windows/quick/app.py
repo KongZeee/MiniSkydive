@@ -50,6 +50,7 @@ import task_status
 import transport
 from glass import Glass, RimProvider
 from shortcuts import ToggleShortcut, offset_for_original
+from skydive_agent.agent.duplex import is_stop_request
 
 
 class Bridge(QObject):
@@ -67,6 +68,8 @@ class Bridge(QObject):
         self.opening = None
         self.request_started = None
         self.local_job = None
+        self.draining = None
+        self.replacement = None
         self.recent_window = None
         self.pending_choices = None
         self.hidden = False
@@ -122,24 +125,13 @@ class Bridge(QObject):
                 w.hide()
             self.app.quit()
         elif kind == "stop":
-            self.discard_choices()
-            self.recent_window = None
-            if self.opening:
-                self.opening.cancel.set()
-                self.opening = None
-            self.pending = None
-            self.request_started = None
-            if self.local_job:
-                key, cancel = self.local_job
-                cancel.set()
-                self.local_job = None
-                self.process("task", dict(rowkey=key, state="stopped"))
-            elif self.client:
-                self.client.stop()
-            self.changed.emit("stop", True)
+            self.interrupt()
         elif kind == "mic":
+            if self.local_job or self.opening or self.draining is not None:
+                self.interrupt(("mic", "") if not self.live else None)
+                return
             if self.pending:
-                self.action("stop")
+                self.interrupt(("mic", "") if self.pending[0] != "mic" else None)
                 return
             if self.live:
                 if self.client:
@@ -182,7 +174,75 @@ class Bridge(QObject):
 
     @Slot(str, result=bool)
     def submit(self, text):
-        return bool(text.strip()) and self.request("text", text.strip())
+        text = text.strip()
+        if not text or self.hidden or self.closed or TEST:
+            return False
+        if is_stop_request(text):
+            self.action("stop")
+            return True
+        if (
+            self.local_job or self.pending or self.draining is not None or self.request_started is not None
+            or self.live or any(t["state"] == "active" for t in self.tasks)
+        ):
+            return self.interrupt(("text", text))
+        return self.request("text", text)
+
+    def interrupt(self, replacement=None):
+        """Cancel first, then let only the newest request acquire the desktop."""
+        self.discard_choices()
+        self.recent_window = None
+        self.replacement = replacement
+        waiting_for_service = self.pending is not None
+        self.pending = None
+        self.request_started = None
+        if self.local_job:
+            key, cancel = self.local_job
+            self.local_job = None
+            cancel.set()
+            self.draining = key
+        elif self.opening:
+            opening, self.opening = self.opening, None
+            opening.cancel.set()
+            if not opening.anchor:
+                self.draining = opening.cancel
+        elif self.draining is None and self.client and not waiting_for_service:
+            self.draining = self.client.interrupt() if replacement else self.client.stop()
+            if replacement and self.draining is None:
+                self.replacement = None
+                self.changed.emit("say", "连接已断开，未切换任务" if self.config["zh"] else "Disconnected. Task not switched.")
+                return False
+        for task in self.tasks:
+            if task["state"] == "active":
+                task["state"] = "stopped"
+        self.changed.emit("history", self.tasks)
+        self.changed.emit("stop", True)
+        if self.draining is None:
+            return self.resume_latest()
+        if replacement:
+            self.changed.emit("handoff", True)
+            token = self.draining
+            QTimer.singleShot(4000, lambda: self.handoff_timeout(token, replacement))
+        return True
+
+    def handoff_timeout(self, token, replacement):
+        if self.closed or self.draining != token or self.replacement is not replacement:
+            return
+        self.replacement = None
+        self.changed.emit("stop", True)
+        self.changed.emit("restore", replacement[1])
+        self.changed.emit("say", "前一个操作还未退出，新指令已保留，请稍后重试。" if self.config["zh"]
+                          else "Previous operation still exiting. Your new request was kept. Retry shortly.")
+
+    def resume_latest(self):
+        request, self.replacement = self.replacement, None
+        self.draining = None
+        self.changed.emit("handoff", False)
+        if not request or self.hidden or self.closed:
+            return True
+        if not self.request(*request):
+            self.changed.emit("restore", request[1])
+            return False
+        return True
 
     @Slot(result=float)
     def clockSeconds(self):
@@ -190,7 +250,7 @@ class Bridge(QObject):
 
     @Slot(str, result=bool)
     def retry(self, task_id):
-        if self.closed or self.hidden or self.pending or not self.tasks:
+        if self.closed or self.hidden or self.pending or self.draining is not None or not self.tasks:
             return False
         row = self.tasks[0]
         if row["id"] != task_id or not row.get("retryable") or not row["title"].strip():
@@ -270,7 +330,7 @@ class Bridge(QObject):
                 log.warning("Local app command: %s", type(exc).__name__)
                 result = "unverified" if plan or route or selections else "error"
             elapsed = round((time.perf_counter_ns() - started) / 1e6)
-            if not cancel.is_set():
+            if not self.closed:
                 self.incoming.emit("local_result", (key, result, elapsed, output, recent))
 
         threading.Thread(target=execute, name="Quick app command", daemon=True).start()
@@ -315,7 +375,7 @@ class Bridge(QObject):
         if TEST:
             self.changed.emit("say", "预览模式 · 已停用桌面操作")
             return False
-        if self.pending or self.local_job:
+        if self.pending or self.local_job or self.draining is not None:
             return False
         self.discard_choices()
         recent, self.recent_window = self.recent_window, None
@@ -396,7 +456,7 @@ class Bridge(QObject):
             except Exception as exc:
                 log.warning("First destination: %s", type(exc).__name__)
                 ready = False
-            if not opening.cancel.is_set() and not self.closed:
+            if not self.closed:
                 self.incoming.emit("opening_result", (opening, ready))
 
         threading.Thread(target=execute, name="Quick first destination", daemon=True).start()
@@ -454,15 +514,35 @@ class Bridge(QObject):
     def process(self, kind, data):
         if self.closed:
             return
+        if kind == "interrupted":
+            if self.draining == data:
+                self.resume_latest()
+            return
+        if kind == "withdrawn":
+            if self.client and self.client.control_revision == data and self.request_started is not None:
+                self.request_started = None
+                self.changed.emit("withdrawn", True)
+            return
+        if kind == "unclear":
+            if not self.hidden:
+                self.changed.emit("say", "没听清，操作已停止。请再说一次。" if self.config["zh"]
+                                  else "I couldn't hear that. Stopped. Please repeat.")
+            return
         if kind == "local_progress":
             if self.local_job and self.local_job[0] == data[0]:
                 self.changed.emit("status", ["Working", data[1]])
             return
         if kind == "local_result":
+            if self.draining == data[0]:
+                self.resume_latest()
+                return
             self.local_result(*data)
             return
         if kind == "opening_result":
             opening, ready = data
+            if self.draining is opening.cancel:
+                self.resume_latest()
+                return
             if opening is self.opening:
                 self.changed.emit("opening", False)
                 if ready:
@@ -492,6 +572,10 @@ class Bridge(QObject):
         elif kind == "status":
             name = data[0] if isinstance(data, list) else data
             if name in ("Offline", "Reconnecting"):
+                if isinstance(self.draining, int):
+                    if self.replacement:
+                        self.changed.emit("restore", self.replacement[1])
+                    self.draining = self.replacement = None
                 if self.opening:
                     self.end_opening(False)
                 self.request_started = None
@@ -600,7 +684,7 @@ class Bridge(QObject):
                 or any(k in record and record[k] != self.config[k] for k in ("dialect", "url", "model"))
             )
             if switching and (
-                self.live or self.pending or self.request_started is not None
+                self.live or self.pending or self.draining is not None or self.request_started is not None
                 or (self.client and self.client.live_on) or any(t["state"] == "active" for t in self.tasks)
             ):
                 return "busy"
