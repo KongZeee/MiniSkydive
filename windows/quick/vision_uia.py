@@ -52,6 +52,8 @@ def _result(display, expected):
 
 
 class Window:
+    _url_prefixes = ("https://",)
+
     def __init__(self, hwnd):
         self.hwnd = int(hwnd)
         self._com = self._uia = self._root = None
@@ -147,7 +149,7 @@ class Window:
                 value = self._pattern(item, name).CurrentValue
             except (OSError, RuntimeError, self._com.COMError):
                 continue
-            if value and value.startswith("https://"):
+            if value and value.startswith(self._url_prefixes):
                 return value
         return ""
 

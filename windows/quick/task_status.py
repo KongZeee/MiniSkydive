@@ -1,6 +1,7 @@
 """Turn safe task metadata into the same explanation in the popup and history."""
 
 _ERRORS = {
+    "reasoning": ("模型不支持所选思考强度，请切换为自动或其他档位", "Unsupported reasoning setting. Choose Auto or another level."),
     "stream": ("模型响应中断", "Model stream interrupted"),
     "http": ("模型接口返回错误", "Model request failed"),
     "auth": ("模型接口拒绝访问，请检查密钥和权限", "Check your model key and permissions"),

@@ -9,7 +9,7 @@ Window {
     flags:Qt.Tool|Qt.FramelessWindowHint|Qt.WindowStaysOnTopHint|Qt.NoDropShadowWindowHint
     color:"transparent"
     width:Math.min(782,Screen.desktopAvailableWidth-24)
-    height:Math.min(548,Screen.desktopAvailableHeight-34)
+    height:Math.min(660,Screen.desktopAvailableHeight-34)
     title:"MiniSkydive · "+t("设置","Settings")
     property int current:0
     property color fg:ui.fg
@@ -34,6 +34,7 @@ Window {
         selectedProfile=profile||({})
         profileName.text=selectedProfile.name||""
         protocol.selected=index(protocols,selectedProfile.dialect)
+        effort.selected=index(effortLevels,selectedProfile.reasoning_effort||"auto")
         endpoint.text=selectedProfile.url||""
         modelName.text=selectedProfile.model==="your-vision-model"?"":(selectedProfile.model||"")
         credential.clear()
@@ -95,6 +96,8 @@ Window {
     property var nav:[t("模型连接","Connection"),t("语音","Voice"),t("桌面控制","Desktop"),t("外观","Appearance"),t("任务记录","History")]
     property var icons:["model","mic","desktop","sliders","history"]
     property var protocols:["deepseek","openai_realtime","gemini_live","qwen4"]
+    readonly property var effortLevels:["auto","none","minimal","low","medium","high","xhigh","max"]
+    readonly property var effortLabels:[t("自动","Auto"),t("不思考","Off"),"Minimal","Low","Medium","High","XHigh","Max"]
     property var profiles:["sensevoice-small","paraformer-zh","whisper-small"]
     property var themes:["glass","light","dark","auto"]
     property var langList:["auto","zh-CN","en"]
@@ -145,6 +148,7 @@ Window {
         let rec={
             profileId:selectedProfile.id||"",profileName:profileName.text.trim(),
             dialect:protocols[protocol.selected], url:endpoint.text.trim(),model:modelName.text.trim()||"your-vision-model",
+            reasoning_effort:(protocol.selected===0 || protocol.selected===3)?effortLevels[effort.selected]:"auto",
             token:credential.text, asr_api_key:asrKey.text, asr_mode:asrMode.selected?"http":"local",
             asr_profile:profiles[asrProfile.selected], asr_endpoint:speechUrl.text, asr_model:speechModel.text,
             tts_enabled:tts.checked,tts_mode:ttsMode.selected?"http":"native",
@@ -331,6 +335,7 @@ Window {
                             Txt {
                                 width:parent.width-20;elide:Text.ElideMiddle;font.pixelSize:12;color:panel.sub
                                 text:pr.modelData.model+"  ·  "+pr.modelData.url.replace(/^\w+:\/\//,"").split("/")[0]
+                                     +"  ·  "+panel.effortLabels[panel.index(panel.effortLevels,pr.modelData.reasoning_effort||"auto")]
                             }
                         }
                     }
@@ -528,6 +533,8 @@ Window {
                         onPicked:function(i){
                             panel.resetCatalog()
                             let p=panel.selectedProfile
+                            effort.selected=p.id && i===panel.index(panel.protocols,p.dialect)?
+                                    panel.index(panel.effortLevels,p.reasoning_effort||"auto"):0
                             if(p.id && i===panel.index(panel.protocols,p.dialect)){
                                 endpoint.text=p.url;modelName.text=p.model==="your-vision-model"?"":p.model
                             }else{
@@ -574,6 +581,18 @@ Window {
                             onClicked:panel.fetchModels()
                         }
                     }
+                    Head{text:panel.t("思考强度","Reasoning effort");visible:effort.visible}
+                    Rail {
+                        id:effort; objectName:"reasoningEffort"
+                        visible:protocol.selected===0 || protocol.selected===3
+                        options:panel.effortLabels
+                        Accessible.name:panel.t("思考强度","Reasoning effort")
+                    }
+                    Foot {
+                        objectName:"effortHint"
+                        text:bridge.effortHint(panel.protocols[protocol.selected]||"", endpoint.text,
+                             modelName.text,panel.effortLevels[effort.selected]||"auto",panel.ui.cn)
+                    }
                     Head{text:panel.t("API 密钥","API key")}
                     Field {
                         id:credential;objectName:"secret";echoMode:TextInput.Password
@@ -601,13 +620,13 @@ Window {
                     Head{text:panel.t("操作设备","Control target")}
                     Rail {id:device;options:["Windows","Android · ADB"]}
                     Toggle{id:quickPlan;visible:!device.selected;text:panel.t("加速指令和连续导航","Speed up actions and navigation")}
-                    Foot{visible:quickPlan.visible && quickPlan.checked;text:panel.t("独立指令优先使用最新画面，改口时保留上下文。语音暂停时可连续选择点名的标签、列表项和树节点，切换窗口时停止。","Standalone actions prioritize the latest screen. Corrections keep context. With voice paused, named tabs and list or tree items can be selected in sequence until the window changes.")}
+                    Foot{visible:quickPlan.visible && quickPlan.checked;text:panel.t("模型输出完整动作后立即执行，逐项核对。打字或说话可暂缓下一步，直接发新指令会切换任务。","Complete streamed actions run as they arrive, with individual checks. Start typing or speaking to hold the next action. Submit a new command to switch tasks.")}
                     Toggle{id:localApps;visible:!device.selected;text:panel.t("在本机打开或切换常用应用","Open or switch supported apps locally")}
                     Foot{visible:localApps.checked && !device.selected;text:panel.t("语音暂停时，输入「打开微信」等单条指令可直接执行，无需模型。","When voice is paused, typed commands like “Open Calculator” run without a model.")}
                     Toggle{id:localWorkflows;visible:localApps.checked && !device.selected;text:panel.t("在本机识别窗口文字并执行多步指令","Read windows and run multi-step commands locally")}
-                    Foot{visible:localWorkflows.visible && localWorkflows.checked;text:panel.t("试试「打开计算器，计算12×7」或「在看板里选步道，再切到地图」。支持窗口名和控件简称，有多个匹配时由你点选。","Try “在看板里选步道，再切到地图”. Short names and initials work for windows and items. Choose from ties.")}
+                    Foot{visible:localWorkflows.visible && localWorkflows.checked;text:panel.t("试试“启用自动换行，标题设为周报”。与指令加速一起开启时，可核对控件、跟踪移动目标，在文档文件夹生成 Office 文件。","Try “Enable Wrap and set Title to Report”. With acceleration enabled, Quick verifies controls, tracks moving targets and creates Office files in Documents.")}
                     Toggle{id:localWeb;visible:localApps.checked && !device.selected;text:panel.t("直接打开常用网站和搜索结果","Open supported sites and searches directly")}
-                    Foot{visible:localWeb.visible && localWeb.checked;text:panel.t("搜索词只交给指定网站。输入「打开 B 站，找个好看的视频」会从公开排行榜选取视频。","Queries go to the selected site. For Bilibili picks, Quick reads links on the public chart.")}
+                    Foot{visible:localWeb.visible && localWeb.checked;text:panel.t("本机搜索直达指定网站。让模型理解网页时，画面和当前页可见文字可发送到所选服务。","Local searches go to the selected site. Web tasks can send the screenshot and visible page text to the chosen model.")}
                     Head{visible:!device.selected;text:panel.t("显示器","Display")}
                     Rail {id:display;visible:!device.selected;options:panel.screens.map(function(s){return s==="auto"?panel.t("自动跟随","Auto"):"#"+s})}
                     Head {text:panel.t("截图长边","Capture size")+"     "+Math.round(edgeSize.value)+" px"}
@@ -666,10 +685,10 @@ Window {
                                 id:body;x:16;y:14;width:parent.width-32;spacing:6
                                 RowLayout {
                                     Txt{
-                                        text:task.modelData.time+"     "+(panel.ui.cn?
+                                        text:task.modelData.time+"     "+(task.modelData.paused && task.modelData.state==="active"?panel.t("已暂停","Paused"):panel.ui.cn?
                                              ({active:"执行中",done:"已完成",stopped:"已停止",failed:"失败",timeout:"响应超时",interrupted:"已中断 · 结果待确认",
-                                               choice:"待选择",dispatched:"已交给浏览器",partial:"部分完成",completed_unverified:"已执行 · 未复核",unverified:"结果待确认"})[task.modelData.state]||task.modelData.state:
-                                             ({choice:"Choose a match",interrupted:"Interrupted · Check result",dispatched:"Sent to browser",partial:"Partial",completed_unverified:"Executed · not verified",unverified:"Check result"})[task.modelData.state]||task.modelData.state)
+                                               choice:"待选择",dispatched:"已交给浏览器",partial:"部分完成",waiting_user:"待处理",taken_over:"已接管",completed_unverified:"已执行 · 未复核",unverified:"结果待确认"})[task.modelData.state]||task.modelData.state:
+                                             ({choice:"Choose a match",interrupted:"Interrupted · Check result",dispatched:"Sent to browser",partial:"Partial",waiting_user:"Needs input",taken_over:"Taken over",completed_unverified:"Executed · not verified",unverified:"Check result"})[task.modelData.state]||task.modelData.state)
                                         color:panel.accent;font.pixelSize:12;Layout.fillWidth:true
                                     }
                                     RetryButton {
@@ -682,6 +701,11 @@ Window {
                                 }
                                 Txt {text:task.modelData.title;wrapMode:Text.Wrap;Layout.fillWidth:true}
                                 Foot {visible:!!text;text:(task.modelData.notes||[]).join("\n")}
+                                Btn {
+                                    objectName:"showDocuments"; visible:!!task.modelData.artifact; enabled:!panel.ui.busy
+                                    text:panel.t("打开所在文件夹","Open containing folder")
+                                    onClicked:bridge.showDocuments(task.modelData.id)
+                                }
                             }
                         }
                     }

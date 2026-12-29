@@ -15,6 +15,8 @@ Window {
     property bool pending: false
     property bool opening: false
     property bool taskBusy: false
+    property bool canPause: false
+    property bool manualPause: false
     property bool handingOff: false
     property bool busy: pending || taskBusy || handingOff || hearing
     property bool live: false
@@ -24,11 +26,15 @@ Window {
     readonly property bool redirecting: busy && entry.text.trim().length>0 && !entry.inputMethodComposing
     property bool online: false
     property string phase: ""
+    property string lastReceipt: ""
     property real taskStart: 0
     property real phaseStart: 0
     property int phaseElapsed: 0
     property int elapsed: 0
-    onBusyChanged:{taskStart=phaseStart=bridge.clockSeconds();elapsed=phaseElapsed=0}
+    onBusyChanged:{
+        taskStart=phaseStart=bridge.clockSeconds();elapsed=phaseElapsed=0
+        if(!busy){canPause=false;manualPause=false}
+    }
     onPhaseChanged:{phaseStart=bridge.clockSeconds();phaseElapsed=0}
     Timer {
         interval:250; running:dock.busy && dock.visible; repeat:true
@@ -45,6 +51,7 @@ Window {
             if (transcribing) return t("正在识别…","Transcribing…")
             return taskBusy ? t("已暂停，正在听…","Paused · listening…") : t("正在听…","Listening…")
         }
+        if (manualPause) return t("已暂停 · 说“继续”或点播放","Paused · say resume or tap play")
         if (opening) return t("正在本机打开目标…","Opening on this PC…")
         if (pending) return t("正在启动本地服务…","Starting local service…")
         if (phase==="Local") return t("正在切换应用…","Switching apps…")
@@ -59,7 +66,7 @@ Window {
         if (phase==="Verifying") return t("操作已执行，正在复核…","Actions ran. Verifying…")
         if (phase==="Tool") return t("正在使用工具…","Using a tool…")
         if (phase==="Search") return t("正在检索…","Searching…")
-        return t("正在执行任务…","Working…")
+        return lastReceipt || t("正在执行任务…","Working…")
     }
     property string lastText: ""
     property var cfg: bridge.initial()
@@ -76,6 +83,7 @@ Window {
     readonly property color edge: light?"#2d0c385d":"#23b3daff"
     readonly property string family:cn?"Microsoft YaHei UI":"Segoe UI Variable"
     property var recent:[]
+    property int queued: 0
     property real cursorX: 0.35
     property real highlight: hover.hovered||demo?1:0
     Behavior on cursorX {NumberAnimation {duration:140;easing.type:Easing.OutQuad}}
@@ -122,22 +130,36 @@ Window {
             case "withdrawn":dock.taskBusy=dock.recent.some(function(e){return e.state==="active"});break
             case "settings":dock.cfg=v; if(!dock.cfg.virtual_cursor)marks.hideCursor();break
             case "history":dock.recent=v;break
+            case "queued":dock.queued=Number(v);break
             case "session_started":dock.online=true;break
             case "reset_model":dock.online=false;dock.taskBusy=false;dock.phase="";reply.hide();break
-            case "started":dock.taskBusy=true;dock.phase="";reply.hide();break
+            case "started":dock.lastReceipt="";dock.taskBusy=true;dock.phase="";reply.hide();break
+            case "receipt":dock.lastReceipt=v;break
+            case "manual_pause":dock.manualPause=v;break
             case "pending":dock.pending=v;if(v)reply.hide();break
             case "opening":dock.opening=v;break
             case "restore":if(v && !entry.text.length)entry.text=v;break
             case "task":
                 if (!dock.recent.length || dock.recent[0].id!==v.id) break
                 dock.taskBusy=v.state==="active"
+                dock.canPause=v.canPause===true && dock.taskBusy
+                dock.manualPause=dock.canPause && v.paused===true
+                if (!v.verified || !v.verified.length) dock.lastReceipt=""
                 if (!dock.taskBusy) dock.phase=""
                 if (dock.taskBusy) reply.hide()
+                if (dock.visible && v.artifact && v.verified && !dock.taskBusy)
+                    dock.note(v.verified[v.verified.length-1])
                 if (dock.visible && v.failureText) reply.showFailure(v)
                 if (dock.visible && v.state==="unverified")
                     dock.note(dock.t("已执行部分操作，复核未完成。请确认当前结果。","Some actions ran. Verification was unavailable. Check the result."))
                 if (dock.visible && v.state==="completed_unverified" && !reply.visible)
                     dock.note(dock.t("操作已执行，未能完成复核。","Actions ran. Verification was unavailable."))
+                if (dock.visible && v.state==="partial")
+                    dock.note(dock.t("部分步骤已核对，已停止后续操作。","Some steps were verified. Stopped here."))
+                if (dock.visible && v.state==="waiting_user")
+                    dock.note(dock.t("没有找到唯一可用的目标，请核对窗口和控件名称。","Check the active window and the target name."))
+                if (dock.visible && v.state==="taken_over")
+                    dock.note(dock.t("检测到接管或窗口变化，已停止。","Control or window changed. Stopped."))
                 break
             case "panel":dock.openTab(v);break
             case "choices":if(dock.visible)reply.showChoices(v);break
@@ -299,6 +321,10 @@ Window {
                 layer.effect:InkShadow {}
                 selectionColor:"#446aff";selectedTextColor:"white"
                 selectByMouse:true
+                onTextEdited: if (dock.taskBusy) bridge.editing(text.trim().length>0 || inputMethodComposing)
+                onPreeditTextChanged: if (dock.taskBusy && preeditText.length) bridge.editing(true)
+                onInputMethodComposingChanged: if (dock.taskBusy && !inputMethodComposing)
+                    Qt.callLater(function() {if (dock.taskBusy && !entry.inputMethodComposing && !entry.text.length) bridge.editing(false)})
                 onAccepted:dock.attempt()
             }
             GlassInk {
@@ -319,7 +345,7 @@ Window {
                 font:entry.font;color:dock.busy||dock.live?dock.accent:dock.sub
                 elide:dock.hearing && dock.voiceDraft.length ? Text.ElideLeft : Text.ElideRight
                 textFormat:Text.PlainText
-                text:dock.busy?dock.phaseText():
+                text:dock.busy?dock.phaseText()+(dock.queued?dock.t("  排队 ","  Queued ")+dock.queued:""):
                      dock.glass?(dock.live ? dock.t("向 MiniSkydive 提问，或直接说话…","Ask MiniSkydive, or just speak…"):
                         dock.t("语音已暂停，仍可输入指令…","Voice paused. Type a request…")):
                      dock.hearing?dock.t("正在听…","Listening…"):
@@ -364,9 +390,15 @@ Window {
         Tool {
             id:redirectButton;objectName:"redirect";visible:dock.redirecting
             glyph:"send";ink:"white";tinted:true;fill:"#276deb";Layout.rightMargin:5
-            tip:dock.t("改用这条指令 · Enter","Replace task · Enter")
+            tip:dock.t("回车改口 · /ask 并行问答 · /next 排队","Enter to replace · /ask a question · /next to queue")
             background:Rectangle{radius:width/2;color:redirectButton.fill}
             onClicked:dock.attempt()
+        }
+        Tool {
+            objectName:"pauseTask";visible:dock.canPause && dock.taskBusy && !dock.redirecting && !dock.handingOff
+            glyph:dock.manualPause?"play":"pause";ink:dock.fg;size:19
+            tip:dock.manualPause?dock.t("重新检查并继续","Recheck and resume"):dock.t("暂停任务","Pause task")
+            onClicked:bridge.action(dock.manualPause?"resume":"pause")
         }
         Tool {
             id:sendButton;objectName:"send"

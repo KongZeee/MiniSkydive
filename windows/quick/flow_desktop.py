@@ -1,0 +1,458 @@
+"""Windows Quick tools. The foreground desktop has one owner. Only that owner can commit an input."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import threading
+import time
+from ctypes import wintypes
+from pathlib import Path
+from urllib.parse import urlsplit
+
+if __package__:
+    from . import aliases, guarded_ui, local_apps, local_web, office_tools, vision_uia
+    from .flow_vision import Observer, Template, wait_label
+else:
+    import aliases
+    import guarded_ui
+    import local_apps
+    import local_web
+    import office_tools
+    import vision_uia
+    from flow_vision import Observer, Template, wait_label
+from skydive_agent.actions.windows_executor import map_windows_coords
+from skydive_agent.agent.quick_flow import allowed, repeat_count, safe_control
+from skydive_agent.types import ActionCommand
+
+
+class _WebWindow(vision_uia.Window):
+    # Localhost dashboards and offline help pages may be served over loopback.
+    _url_prefixes = ("https://", "http://127.0.0.1:", "http://localhost:")
+
+
+def _web_url(url):
+    try:
+        p = urlsplit(url)
+        local = p.scheme == "http" and p.hostname in ("127.0.0.1", "localhost") and p.port
+        return bool(
+            (p.scheme == "https" or local)
+            and p.hostname
+            and p.username is None
+            and p.password is None
+            and "\\" not in url
+            and url.isprintable()
+        )
+    except (ValueError, TypeError):
+        return False
+
+
+def _link_allowed(before, url):
+    if not _web_url(before) or not _web_url(url) or before == url:
+        return False
+    origin, target = urlsplit(before), urlsplit(url)
+    if "http" in (origin.scheme, target.scheme):
+        return origin.scheme == target.scheme and origin.netloc == target.netloc
+    return True
+
+
+def _label(item):
+    return (item.CachedName or "").strip()
+
+
+def _count_visible(win, label, guard):
+    win._guard(guard)
+    matches = [
+        e
+        for e in win._elements(exact_name=label)
+        if _label(e) == label and guard._inside(e.CurrentBoundingRectangle)
+    ]
+    win._guard(guard)
+    return len(matches)
+
+
+class Run:
+    """A task-scoped capability. Old workers keep their own permanently revoked event."""
+
+    def __init__(self, owner, task_id, goal, capture, *, desktop=None):
+        self.owner, self.task_id, self.goal = owner, task_id, goal
+        self.stop = threading.Event()
+        self.desktop = desktop or guarded_ui.Desktop()
+        self.target = owner.display_target
+        self.anchor = self.desktop.state()
+        self.prior = getattr(owner, "prior_window", None)
+        self.vision = Observer(capture, self.stop, enabled=lambda: not self.is_set())
+        self.writes = set()
+        self.sent = False
+        self.processed = 0
+        self.closed = False
+        self.refresh_required = False
+
+    def start(self):
+        if not self.is_set() and not repeat_count(self.goal):
+            self.vision.start()
+
+    def close(self):
+        self.stop.set()
+        self.vision.invalidate()
+
+    def is_set(self):
+        return (
+            self.stop.is_set()
+            or self.owner.input_blocked()
+            or self.owner.flow is not self
+            or self.owner.display_target != self.target
+            or not self.owner.allow_navigation
+        )
+
+    def wait(self, seconds):
+        return self.stop.wait(seconds) or self.is_set()
+
+    def after_external_input(self):
+        self.vision.invalidate()
+        self.anchor = self.desktop.state()
+        self.prior = None
+
+    def return_from_editor(self):
+        """Resume only via our own dock, back to the original window and process."""
+        state = self.desktop.state()
+        dock = getattr(self.owner, "dock_hwnd", 0)
+        if not self.anchor or not state or state[:2] != (dock, os.getpid()):
+            return
+        origin = self.anchor[:2] if self.anchor[1] != os.getpid() else self.prior
+        if origin and getattr(self.owner, "prior_window", None) == origin:
+            self.anchor, self.prior = state, origin
+
+    def _bind(self):
+        current = self.desktop.state()
+        if not current or self.anchor != current or self.is_set():
+            return False
+        # Typing into Quick puts the dock in front. Only restore the same external
+        # window that held focus immediately before the dock. Never guess by title.
+        if current[1] == os.getpid():
+            if not self.prior or current[0] != getattr(self.owner, "dock_hwnd", 0):
+                return False
+            target = self.desktop.describe(self.prior[0])
+            if not target or target.value != self.prior or self.is_set() or self.desktop.state() != current:
+                return False
+            self.desktop.user.SetForegroundWindow(wintypes.HWND(self.prior[0]))
+            new = self.desktop.state()
+            if not new or new[:2] != self.prior or current[2] != new[2]:
+                return False
+            self.anchor = new
+            self.vision.invalidate()
+        return not self.lost()
+
+    def lost(self):
+        return self.is_set() or not self.anchor or self.desktop.state() != self.anchor
+
+    def _check(self, win):
+        win._guard(self)
+        if self.lost():
+            raise RuntimeError("Desktop taken over")
+
+    def _wait_for(self, win, predicate, duration=0.60):
+        deadline = time.monotonic() + duration
+        while True:
+            self._check(win)
+            if predicate():
+                self._check(win)
+                return True
+            if time.monotonic() >= deadline or self.wait(0.026):
+                return False
+
+    def _commit(self, win, item, operation):
+        if (
+            item.CurrentIsOffscreen
+            or item.CurrentIsPassword
+            or not item.CurrentIsEnabled
+            or item.CurrentControlType != item.CachedControlType
+            or (item.CurrentName or "").strip() != _label(item)
+        ):
+            return False
+        self._check(win)
+        self.sent = True
+        operation()
+        self.vision.invalidate()
+        self._check(win)
+        return True
+
+    def _web(self, win, parts):
+        if local_apps.Windows().executable(win.hwnd) not in local_web._BROWSERS:
+            return self._result("missing")
+        doc = win.document(_web_url, self)
+        if doc is None:
+            return self._result("missing")
+        before = win._address(doc)
+        if parts[0] == "read":
+            lines, length = [], 0
+            roles = {win.api.UIA_TextControlTypeId, win.api.UIA_HyperlinkControlTypeId}
+            for node in win._elements(root=doc):
+                if node.CachedControlType not in roles:
+                    continue
+                name = _label(node)
+                if not name or name in lines:
+                    continue
+                # Off-screen children, edit controls and hidden accessible names
+                # must not turn a visible-page read into an entire document dump.
+                self._check(win)
+                rect = node.CurrentBoundingRectangle
+                if not self._inside(rect):
+                    continue
+                lines.append(name[:350])
+                length += len(lines[-1])
+                if length >= 3000 or len(lines) == 70:
+                    break
+            self._check(win)
+            if not lines or not win.still_at(doc, lambda address: address == before, self):
+                return self._result("missing")
+            return self._result("verified", page="\n".join(lines)[:3200])
+        matches = [
+            node
+            for node in win._elements(win.api.UIA_HyperlinkControlTypeId, root=doc)
+            if _label(node) == parts[1] and node.CachedIsEnabled
+        ]
+        if len(matches) != 1 or not self._inside(matches[0].CurrentBoundingRectangle):
+            return self._result("missing")
+        link = matches[0]
+        url = win._address(link)
+        if not _link_allowed(before, url) or not win.still_at(doc, lambda address: address == before, self):
+            return self._result("waiting")
+        invoke = win._pattern(link, "Invoke")
+        if win._address(link) != url or not self._commit(win, link, invoke.Invoke):
+            return self._result("waiting")
+        ok = self._wait_for(win, lambda: win.document(lambda address: address == url, self) is not None, 1.25)
+        return self._result("verified" if ok else "unknown")
+
+    def _inside(self, rect):
+        return (
+            rect.right > rect.left
+            and rect.bottom > rect.top
+            and self.desktop.point((rect.left + rect.right) // 2, (rect.top + rect.bottom) // 2) == self.anchor[0]
+        )
+
+    def _named(self, parts):
+        if not self._bind():
+            return self._result("takeover")
+        window = _WebWindow if parts[0] in ("read", "link") else vision_uia.Window
+        with window(self.anchor[0]) as win:
+            op = parts[0]
+            if op in ("read", "link"):
+                return self._web(win, parts)
+            label = parts[1]
+            if op == "wait":
+                ok = self._wait_for(win, lambda: _count_visible(win, label, self) == 1, 0.40)
+                if not ok:
+                    ok = wait_label(self.vision, label, time.monotonic() + 0.55, self)
+                self._check(win)
+                return self._result("verified" if ok else "missing")
+            roles = {
+                "select": ("TabItem", "ListItem", "TreeItem", "DataItem", "RadioButton"),
+                "check": ("CheckBox",),
+                "fill": ("Edit",),
+                "press": ("Button",),
+            }[op]
+            ids = {getattr(win.api, "UIA_" + name + "ControlTypeId") for name in roles}
+            deadline = time.monotonic() + (0.5 if self.processed > 1 else 0.14)
+            while True:
+                self._check(win)
+                items = [
+                    e
+                    for e in win._elements(exact_name=label)
+                    if _label(e) == label and e.CachedIsEnabled and e.CachedControlType in ids
+                ]
+                if items or time.monotonic() >= deadline or self.wait(0.03):
+                    break
+            if len(items) != 1:
+                if items or op == "press":
+                    return self._result("waiting" if items else "missing")
+                self._check(win)
+                candidates = [
+                    aliases.Candidate(_label(e), e)
+                    for e in win._elements()
+                    if e.CachedIsEnabled and e.CachedControlType in ids and safe_control(_label(e))
+                ]
+                items = [
+                    match.value
+                    for match in aliases.resolve(label, candidates)
+                    if op == "select" or aliases.equivalent(label, match.name)
+                ]
+                if len(items) != 1:
+                    return self._result("waiting" if items else "missing")
+                label = _label(items[0])
+            item = items[0]
+            if not self._inside(item.CurrentBoundingRectangle):
+                return self._result("waiting")
+            if op == "select":
+                pattern = win._pattern(item, "SelectionItem")
+
+                def verified():
+                    return bool(pattern.CurrentIsSelected)
+
+                dispatch = pattern.Select
+            elif op == "check":
+                pattern = win._pattern(item, "Toggle")
+                if pattern.CurrentToggleState not in (0, 1):
+                    return self._result("waiting")
+
+                def verified():
+                    return pattern.CurrentToggleState == int(parts[2])
+
+                dispatch = pattern.Toggle
+            elif op == "fill":
+                pattern = win._pattern(item, "Value")
+                if pattern.CurrentIsReadOnly or pattern.CurrentValue not in ("", parts[2]):
+                    return self._result("waiting")
+
+                def verified():
+                    return pattern.CurrentValue == parts[2]
+
+                def dispatch():
+                    if pattern.CurrentValue != "" or self.lost():
+                        raise RuntimeError("Field changed")
+                    pattern.SetValue(parts[2])
+            else:
+                if _count_visible(win, parts[2], self):
+                    return self._result("waiting")
+                invoke = win._pattern(item, "Invoke")
+
+                def verified():
+                    return _count_visible(win, parts[2], self) == 1
+
+                dispatch = invoke.Invoke
+            if not verified() and not self._commit(win, item, dispatch):
+                return self._result("waiting")
+
+            def readback():
+                return verified() and (
+                    op == "press"
+                    or (
+                        not item.CurrentIsPassword
+                        and not item.CurrentIsOffscreen
+                        and (item.CurrentName or "").strip() == label
+                    )
+                )
+
+            return self._result("verified" if self._wait_for(win, readback) else "unknown")
+
+    def _result(self, status, **details):
+        return {"status": status, "sent": self.sent, **details}
+
+    def _export(self, parts):
+        from PySide6.QtCore import QStandardPaths
+
+        documents = QStandardPaths.writableLocation(QStandardPaths.DocumentsLocation)
+        if not documents:
+            return self._result("waiting")
+        path = office_tools.create(parts, Path(documents) / "MiniSkydive", self)
+        if not path:
+            return self._result("takeover")
+        self.sent = True
+        return self._result("verified", artifact=path.name)
+
+    async def _track(self, parts, frame, size):
+        if not frame or not self._bind() or frame.display_bounds is None:
+            return self._result("takeover")
+        x, y = round(parts[1] * frame.width / size[0]), round(parts[2] * frame.height / size[1])
+        original = map_windows_coords(x, y, frame=frame, primary_bounds=frame.display_bounds)
+        if self.desktop.point(*original) != self.anchor[0]:
+            return self._result("takeover")
+        template = await asyncio.to_thread(Template, frame, x, y)
+        count, prior, absent = 0, None, 0
+        deadline = time.monotonic() + 12.0
+        while not self.lost() and time.monotonic() < deadline:
+            image = await asyncio.to_thread(self.vision.capture)
+            point = await asyncio.to_thread(template.find, image)
+            if prior is not None:
+                if not template.departed(image, prior):
+                    absent = 0
+                    await asyncio.sleep(0.025)
+                    continue
+                absent += 1
+                if absent < 2:
+                    await asyncio.sleep(0.02)
+                    continue
+                count += 1
+                if count == parts[3]:
+                    return self._result("verified", count=count)
+                prior, absent = None, 0
+            if not point:
+                await asyncio.sleep(0.025)
+                continue
+            # Require the same target in two current frames, not just the model's old screenshot.
+            fresh = await asyncio.to_thread(self.vision.capture)
+            if (
+                await asyncio.to_thread(template.find, fresh) != point
+                or not 0 <= time.time() - fresh.ts <= 0.20
+                or fresh.ts <= image.ts
+            ):
+                continue
+            px, py = map_windows_coords(*point, frame=fresh, primary_bounds=fresh.display_bounds)
+            if self.desktop.point(px, py) != self.anchor[0] or self.lost():
+                return self._result("takeover")
+            click = ActionCommand(
+                "click", {"x": point[0], "y": point[1], "button": "left"}, f"click {point[0]} {point[1]}"
+            )
+            self.sent = True
+            reply = await self.owner.executor.execute(click, fresh)
+            state = self.desktop.state()
+            if not reply.ok or self.is_set() or not state or state[:2] != self.anchor[:2]:
+                return self._result("unknown")
+            self.anchor = state
+            prior = point
+        return self._result(
+            "takeover" if self.lost() else "partial" if count else "unknown" if self.sent else "missing"
+        )
+
+    async def execute(self, item, frames):
+        parts, size = item.get("flow"), item.get("size")
+        self.sent = False
+        if (
+            self.closed
+            or self.is_set()
+            or item.get("flow_task") != self.task_id
+            or item.get("mode") != "drive"
+            or not isinstance(size, list)
+            or len(size) != 2
+            or any(type(n) is not int or n < 1 for n in size)
+            or not allowed(parts, self.goal, size)
+        ):
+            return self._result("waiting")
+        op = parts[0]
+        key = (op, str(parts[1]) if len(parts) > 1 else "")
+        if key in self.writes or self.processed >= 24:
+            return self._result("waiting")
+        self.processed += 1
+        try:
+            if op == "track":
+                if type(item.get("frame_seq")) is not int:
+                    return self._result("missing")
+                reference = frames.observed(item["frame_seq"])
+                if not reference or not reference.jpeg_bytes:
+                    return self._result("missing")
+                result = await self._track(parts, reference, size)
+            elif op == "export":
+                result = await asyncio.to_thread(self._export, parts)
+            else:
+                result = await asyncio.to_thread(self._named, parts)
+        except Exception:  # noqa: BLE001 - COM, vision and document providers have independent failure types
+            result = self._result("unknown" if self.sent else "takeover" if self.lost() else "missing")
+        if (
+            not self.sent
+            and not self.stop.is_set()
+            and self.owner.flow is self
+            and result["status"] != "verified"
+            and (
+                getattr(self.owner, "typing_task", None)
+                or getattr(self.owner, "voice_hold", False)
+                or getattr(self.owner, "manual_hold", False)
+            )
+        ):
+            # The user spoke during an uncommitted lookup. The server owns
+            # resume/cancel. Never mark a dispatched operation as resumable.
+            return self._result("held")
+        if self.sent or (op not in ("read", "wait") and result["status"] == "verified"):
+            self.writes.add(key)
+        if result["status"] not in ("verified", "missing"):
+            self.closed = True
+        return result

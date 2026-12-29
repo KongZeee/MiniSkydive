@@ -33,6 +33,14 @@ _GROUPS = (
     ("关于", "about"),
 )
 _EQUIVALENT = {_key(alias): group[0] for group in _GROUPS for alias in group}
+
+
+def equivalent(query, name):
+    """For state changes, allow exact spellings and explicit synonyms only."""
+    left, right = _key(query), _key(name)
+    return bool(left and (left == right or (left in _EQUIVALENT and _EQUIVALENT[left] == _EQUIVALENT.get(right))))
+
+
 _HAN = re.compile(r"[\u3400-\u9fff]")
 _SEPARATOR = re.compile(r"\s+[-–—]\s+|[|｜·—›»_]")
 

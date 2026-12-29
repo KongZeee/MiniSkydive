@@ -44,6 +44,7 @@ from ..audio.asr import (
 )
 from ..config import AppConfig, sanitize_ascii_field
 from ..context.history_store import HistoryStore, frame_retention_from_config
+from ..llm.effort import parse as parse_effort
 from ..llm.realtime_bridge import resolve_realtime_provider
 from .console_ui import CONSOLE_HTML
 from .security import LocalOriginGuard
@@ -217,6 +218,7 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                 "realtime_provider": resolve_realtime_provider(rt.cfg.llm),
                 "llm": {
                     "dialect": rt.cfg.llm.dialect,
+                    "reasoning_effort": rt.cfg.llm.reasoning_effort,
                     "base_url": rt.cfg.llm.base_url,
                     "model": rt.cfg.llm.model,
                     "has_api_key": bool(rt.cfg.llm.api_key()),
@@ -262,9 +264,15 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             ("token", "api_key"),
             ("api_key", "api_key"),
             ("dialect", "dialect"),
+            ("reasoning_effort", "reasoning_effort"),
         ):
             if dst_k not in llm_in and isinstance(body.get(src_k), str):
                 llm_in[dst_k] = body[src_k]
+        if "reasoning_effort" in llm_in or "reasoning_effort" in body:
+            try:
+                llm_in["reasoning_effort"] = parse_effort(llm_in.get("reasoning_effort"))
+            except ValueError:
+                return JSONResponse({"error": "Invalid reasoning_effort"}, status_code=400)
         if "base_url" not in llm_in and isinstance(llm_in.get("url"), str):
             llm_in["base_url"] = llm_in["url"]
         if "api_key" not in llm_in and isinstance(llm_in.get("token"), str):
@@ -348,6 +356,8 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                     pass
             if isinstance(llm_in.get("dialect"), str) and llm_in["dialect"].strip():
                 r.cfg.llm.dialect = llm_in["dialect"].strip()
+            if "reasoning_effort" in llm_in:
+                r.cfg.llm.reasoning_effort = llm_in["reasoning_effort"]
             if isinstance(llm_in.get("base_url"), str) and _clean_ascii_field(llm_in["base_url"]):
                 r.cfg.llm.base_url = _clean_ascii_field(llm_in["base_url"]).rstrip("/")
                 if hasattr(r.llm, "_dedup_checked"):

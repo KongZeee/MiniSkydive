@@ -444,12 +444,15 @@ def _apply_window_visual_polish(
 class _FramePublisher:
     """Pair each published sequence with its mapping for this connection only."""
 
-    def __init__(self, ws: Any, t0: float) -> None:
+    def __init__(self, ws: Any, t0: float, *, retain_visual=None) -> None:
         self._ws = ws
         self._t0 = t0
         self._seq = 0
         self._lock = asyncio.Lock()
         self._recent: deque[ScreenFrame] = deque(maxlen=32)
+        self._retain_visual = retain_visual
+        self._visual: deque[ScreenFrame] = deque(maxlen=12)
+        self._visual_lock = threading.Lock()
         self.display_target = "auto"
         self.generation = 0
 
@@ -462,7 +465,19 @@ class _FramePublisher:
             self.display_target = target
             self.generation += 1
             self._recent.clear()
+            self.clear_visual()
         return self.generation
+
+    def clear_visual(self) -> None:
+        with self._visual_lock:
+            self._visual.clear()
+
+    def observed(self, seq: int | str | None) -> ScreenFrame | None:
+        """Only the exact transmitted pixels can anchor a proposal. Never rebase on latest."""
+        if seq is None:
+            return None
+        with self._visual_lock:
+            return next((frame for frame in reversed(self._visual) if str(frame.seq) == str(seq)), None)
 
     def lookup(self, seq: int | str | None) -> ScreenFrame | None:
         if seq is None:  # Older senders without a frame reference.
@@ -485,8 +500,14 @@ class _FramePublisher:
                 MEDIA_HEADER.pack(1, time.monotonic() - self._t0, self._seq) + frame.jpeg_bytes
             )
             if generation == self.generation:
-                # Execution only needs the dimensions and bounds, never the old JPEGs.
+                # Keep the legacy geometry cache pixel-free. Only a negotiated
+                # Quick client needs a small, separate window of original images.
                 self._recent.append(replace(frame, seq=self._seq, jpeg_bytes=b""))
+                if self._retain_visual and self._retain_visual():
+                    with self._visual_lock:
+                        self._visual.append(replace(frame, seq=self._seq))
+                        while sum(len(f.jpeg_bytes) for f in self._visual) > 6 * 1024 * 1024:
+                            self._visual.popleft()
             await self._ws.send(json.dumps({"type": event_type, "data": {**data, "seq": self._seq}}))
             return True
 
@@ -1949,6 +1970,8 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
             cfg_payload["url"] = _clean_ascii_field(str(saved["url"]))
         if saved.get("model"):
             cfg_payload["model"] = _clean_ascii_field(str(saved["model"]))
+        if saved.get("reasoning_effort"):
+            cfg_payload["reasoning_effort"] = str(saved["reasoning_effort"])
         if saved.get("token") or (saved.get("quick_profile_id") and saved.get("token") == ""):
             # An explicitly keyless connection must suppress any previous or environment credential.
             cfg_payload["token"] = _clean_ascii_field(str(saved["token"]))
@@ -2118,7 +2141,9 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                     out_queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
                     self.out_queue = out_queue
 
-                    frames = _FramePublisher(ws, t0)
+                    frames = _FramePublisher(ws, t0, retain_visual=getattr(self, "retain_visual", None))
+                    if hasattr(self, "retain_visual"):
+                        self.visual_publisher = frames
 
                     async def _upload_fresh_baseline(*, request_id: str | None = None) -> bool:
                         target = self.display_target
@@ -2308,15 +2333,21 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                                     self.ui_queue.put(("say", tr(resolve_language(self.ui_language_pref), "msg_mic_unavailable")))
                                 await asyncio.sleep(2.0)
 
-                    async def execute_commands(d: dict[str, Any]) -> None:
+                    async def execute_commands(d: dict[str, Any], frames=frames) -> None:
                         results = []
                         refresh = False
                         for item in d.get("cmds") or []:
                             if not isinstance(item, dict):
                                 item = {}
                             cid = item.get("cmd_id", "")
-                            if getattr(self, "control_hold", False) or getattr(self, "voice_hold", False):
+                            if getattr(self, "control_hold", False) or (getattr(self, "voice_hold", False) and "flow" not in item):
                                 results.append({"cmd_id": cid, "ok": False, "error": "superseded"})
+                                continue
+                            if "flow" in item:
+                                receipt = {"status": "waiting"}
+                                if hasattr(self, "execute_flow"):
+                                    receipt = await self.execute_flow(item, frames)
+                                results.append({"cmd_id": cid, "ok": receipt.get("status") == "verified", "receipt": receipt})
                                 continue
                             line = str(item.get("line", ""))
                             # Wire lines from SkydiveAppSession are translated into frame pixels
@@ -2464,6 +2495,10 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                                     await execute_commands(d)
                     finally:
                         self.out_queue = None
+                        if hasattr(self, "_end_flow"):
+                            self._end_flow()
+                            frames.clear_visual()
+                            self.visual_publisher = None
                         if command_job is not None:
                             tasks.append(command_job)
                         for t in tasks:

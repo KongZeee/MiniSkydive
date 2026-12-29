@@ -24,6 +24,7 @@ from urllib.parse import urlparse
 import httpx
 
 from ..config import LLMConfig, sanitize_api_token, sanitize_ascii_field
+from . import effort as effort_settings
 
 
 async def _finish_sse(lines: AsyncIterator[str]) -> None:
@@ -52,6 +53,7 @@ class ModelResponseError(RuntimeError):
             "context_length_exceeded": "context", "model_not_found": "model",
             "invalid_api_key": "auth", "authentication_error": "auth",
             "server_error": "server", "overloaded_error": "server",
+            "unsupported_reasoning_effort": "reasoning",
         }
         if isinstance(error, dict):
             for field in ("code", "type", "status"):
@@ -312,6 +314,12 @@ class UnifiedDualModeLLM:
             return False
 
     def build_fast_action_payload(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
+        payload = self._fast_defaults(messages)
+        if messages and messages[0].get("role") == "system" and 'flow ["export"' in str(messages[0].get("content", "")):
+            payload["max_tokens"] = max(self.cfg.action_max_tokens, self.cfg.reflect_max_tokens)
+        return effort_settings.apply(payload, self.cfg)
+
+    def _fast_defaults(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "model": self.cfg.model,
             "messages": messages,
@@ -334,6 +342,9 @@ class UnifiedDualModeLLM:
         return payload
 
     def build_low_reflect_payload(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
+        return effort_settings.apply(self._reflect_defaults(messages), self.cfg)
+
+    def _reflect_defaults(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "model": self.cfg.model,
             "messages": messages,
@@ -386,7 +397,7 @@ class UnifiedDualModeLLM:
             # Some V4 relays accept template options but still spend seconds
             # reasoning before a single click. Keep the verifier independent.
             hint = (
-                quick and self.cfg.dialect.lower() == "deepseek"
+                quick and getattr(self.cfg, "reasoning_effort", "auto") == "auto" and self.cfg.dialect.lower() == "deepseek"
                 and self.cfg.model.lower().split("/")[-1].startswith("deepseek-v4")
                 and "chat_template_kwargs" in payload
                 and provider not in self._unsupported_thinking
@@ -410,7 +421,10 @@ class UnifiedDualModeLLM:
                         force_keys = None
                         continue
                     if resp.status_code >= 400:
-                        body = (await resp.aread()).decode("utf-8", errors="replace")[:300]
+                        body = (await resp.aread()).decode("utf-8", errors="replace")[:2048]
+                        if effort_settings.rejected(self.cfg, resp.status_code, body):
+                            raise ModelResponseError("Fast action", status=resp.status_code,
+                                                     error={"code": "unsupported_reasoning_effort"})
                         if hint and attempt < 2 and _rejects_thinking_hint(resp.status_code, body):
                             # Only an explicit pre-stream option rejection is safe to retry.
                             self._unsupported_thinking.add(provider)
@@ -470,11 +484,12 @@ class UnifiedDualModeLLM:
         for attempt in range(3):
             wire_msgs, newly_sent = self._compress_images(messages, force_upload_keys=force_keys)
             if read_only:
-                payload = self.build_fast_action_payload(wire_msgs)
+                payload = self._fast_defaults(wire_msgs)
                 payload.pop("stream_options", None)
                 payload.update(stream=False, response_format={"type": "json_object"}, max_tokens=96)
                 if "temperature" in payload:
                     payload["temperature"] = 0.0
+                payload = effort_settings.apply(payload, self.cfg, read_only=True)
             else:
                 payload = self.build_low_reflect_payload(wire_msgs)
             try:
@@ -496,6 +511,8 @@ class UnifiedDualModeLLM:
             if resp.status_code in (502, 503, 504) and self._activate_fallback(f"HTTP {resp.status_code}"):
                 force_keys = None
                 continue
+            if resp.status_code >= 400 and effort_settings.rejected(self.cfg, resp.status_code, resp.text):
+                raise ModelResponseError("Reflection", status=resp.status_code, error={"code": "unsupported_reasoning_effort"})
             if "temperature" in payload and _is_temperature_rejection(resp.status_code, resp.text[:300]):
                 self._omit_temperature = True
                 continue
@@ -516,7 +533,7 @@ class UnifiedDualModeLLM:
         if read_only and (not content or choices[0].get("finish_reason") not in (None, "stop")):
             raise ValueError("incomplete screen observation")
         if not content:
-            # Reasoning hit reflect_max_tokens inside <think>; rescue strict JSON immediately with thinking disabled.
+            # Ask for strict JSON again using the selected action policy.
             rescue_instruction = (
                 f"[Completed reasoning excerpt]\n{reasoning[-2000:]}\n\n"
                 "Output ONLY the final valid JSON object with exact keys: "
@@ -526,7 +543,8 @@ class UnifiedDualModeLLM:
             rescue_payload = self.build_fast_action_payload(rescue_msgs)
             rescue_payload["stream"] = False
             rescue_payload.pop("stream_options", None)
-            rescue_payload["max_tokens"] = 512
+            if getattr(self.cfg, "reasoning_effort", "auto") in ("auto", "none"):
+                rescue_payload["max_completion_tokens" if "max_completion_tokens" in rescue_payload else "max_tokens"] = 512
             rescue_payload["response_format"] = {"type": "json_object"}
             r2 = await self._client.post(self._endpoint(), headers=self._headers(), json=rescue_payload)
             if r2.status_code < 400:
@@ -566,10 +584,10 @@ class UnifiedDualModeLLM:
         fast_payload = self.build_fast_action_payload(req_msgs)
         fast_payload["stream"] = False
         fast_payload.pop("stream_options", None)
-        fast_payload["max_tokens"] = 1
+        fast_payload["max_completion_tokens" if "max_completion_tokens" in fast_payload else "max_tokens"] = 1
 
         t0 = time.perf_counter()
-        if self.cfg.dialect.lower() == "deepseek":
+        if self.cfg.dialect.lower() == "deepseek" and getattr(self.cfg, "reasoning_effort", "auto") == "auto":
             slow_payload = self.build_low_reflect_payload(req_msgs)
             slow_payload.pop("response_format", None)
             slow_payload["max_tokens"] = 1

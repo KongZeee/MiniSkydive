@@ -33,8 +33,8 @@ if sys.stdout is None:
     sys.stdout = sys.stderr
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
 log = logging.getLogger("quick")
-from PySide6.QtCore import QLockFile, QObject, Qt, QTimer, QUrl, Signal, Slot
-from PySide6.QtGui import QIcon, QSurfaceFormat
+from PySide6.QtCore import QLockFile, QObject, QStandardPaths, Qt, QTimer, QUrl, Signal, Slot  # noqa: I001
+from PySide6.QtGui import QDesktopServices, QIcon, QSurfaceFormat
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuick import QQuickWindow
@@ -51,6 +51,8 @@ import transport
 from glass import Glass, RimProvider
 from shortcuts import ToggleShortcut, offset_for_original
 from skydive_agent.agent.duplex import is_stop_request
+from skydive_agent.agent.quick_conversation import route
+from skydive_agent.llm.effort import describe
 
 
 class Bridge(QObject):
@@ -76,12 +78,20 @@ class Bridge(QObject):
         self.tray = None
         self.shortcut = None
         self.tasks = []
+        self.queue = []
+        self.prior_window = None
+        self.focus_timer = QTimer(self)
+        self.focus_timer.timeout.connect(self.remember_focus)
+        if not TEST and sys.platform == "win32":
+            self.desktop = guarded_ui.Desktop()
+            self.focus_timer.start(160)
         self.session = False
         self.config = transport.preferences()
         if TEST:
             self.config.update(
                 url="http://127.0.0.1:8000/v1",
                 model="your-vision-model",
+                reasoning_effort="auto",
                 dialect="deepseek",
                 theme="glass",
                 ui_language="zh-CN",
@@ -96,7 +106,7 @@ class Bridge(QObject):
             )
             self.config["modelProfiles"] = [dict(
                 id="default", name="Local", url=self.config["url"], model=self.config["model"],
-                dialect=self.config["dialect"], hasKey=False,
+                dialect=self.config["dialect"], reasoning_effort="auto", hasKey=False,
             )]
         self.fx.apply(self.config["theme"])
         self.incoming.connect(self.process, Qt.QueuedConnection)
@@ -105,6 +115,16 @@ class Bridge(QObject):
 
     def update_style(self, *args):
         self.changed.emit("system_light", self.systemLight())
+
+    def remember_focus(self):
+        # Remember only the transient HWND/PID pair, never a background window's
+        # name, contents or screenshot. Focus restoration checks both again.
+        if not self.hidden and not self.closed:
+            state = self.desktop.state()
+            if state and state[1] != os.getpid():
+                self.prior_window = state[:2]
+                if self.client:
+                    self.client.prior_window = self.prior_window
 
     @Slot(result=bool)
     def systemLight(self):
@@ -118,6 +138,10 @@ class Bridge(QObject):
     def initial(self):
         return self.config
 
+    @Slot(str, str, str, str, bool, result=str)
+    def effortHint(self, dialect, endpoint, model, choice, zh):
+        return describe(dialect, endpoint.strip(), model.strip(), choice, zh)
+
     @Slot(str)
     def action(self, kind):
         if kind == "quit":
@@ -126,6 +150,8 @@ class Bridge(QObject):
             self.app.quit()
         elif kind == "stop":
             self.interrupt()
+        elif kind in ("pause", "resume") and self.client:
+            self.client.pause_task(kind == "pause")
         elif kind == "mic":
             if self.local_job or self.opening or self.draining is not None:
                 self.interrupt(("mic", "") if not self.live else None)
@@ -148,6 +174,7 @@ class Bridge(QObject):
             if self.hidden:
                 return
             self.hidden = True
+            self.prior_window = None
             self.action("stop")
             if self.client and (self.live or self.client.live_on):
                 self.client.toggle(False)
@@ -172,14 +199,42 @@ class Bridge(QObject):
     def clipboard(self, txt):
         self.app.clipboard().setText(txt)
 
+    @Slot(str)
+    def showDocuments(self, task_id):
+        # Only expose the fixed output folder. Never use a model-supplied path or launch a file.
+        if any(t["id"] == task_id and t.get("artifact") for t in self.tasks):
+            docs = QStandardPaths.writableLocation(QStandardPaths.DocumentsLocation)
+            if docs and (Path(docs) / "MiniSkydive").is_dir():
+                QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(docs) / "MiniSkydive")))
+
+    @Slot(bool)
+    def editing(self, active):
+        if self.client and not self.hidden and not self.closed and self.draining is None:
+            self.client.set_typing(active)
+
     @Slot(str, result=bool)
     def submit(self, text):
         text = text.strip()
         if not text or self.hidden or self.closed or TEST:
             return False
+        intent, phrase = route(text)
+        if intent in ("pause", "resume") and self.client and getattr(self.client, "flow", None):
+            if self.client.pause_task(intent == "pause"):
+                self.editing(False)
+                return True
+            return False
         if is_stop_request(text):
             self.action("stop")
             return True
+        running = any(row["state"] == "active" for row in self.tasks) or self.local_job or self.request_started
+        if running and self.draining is None:
+            if intent in ("ignore", "progress", "queue", "ask"):
+                issued = self.aside(intent, phrase)
+                if issued:
+                    self.editing(False)
+                return issued
+            if intent == "replace" and phrase:
+                text = phrase
         if (
             self.local_job or self.pending or self.draining is not None or self.request_started is not None
             or self.live or any(t["state"] == "active" for t in self.tasks)
@@ -187,8 +242,51 @@ class Bridge(QObject):
             return self.interrupt(("text", text))
         return self.request("text", text)
 
+    def aside(self, intent, phrase):
+        zh = self.config["zh"]
+        if intent == "queue":
+            if not phrase or len(self.queue) >= 6:
+                self.changed.emit("say", "队列已满，未追加" if zh else "Queue full")
+                return False
+            self.queue.append(phrase)
+            self.changed.emit("queued", len(self.queue))
+            self.changed.emit("say", f"已排队 · {phrase[:76]}" if zh else f"Queued · {phrase[:76]}")
+        elif intent == "progress":
+            task = next((t for t in self.tasks if t["state"] == "active"), None)
+            title = (task or {}).get("title") or "…"
+            last = (task or {}).get("notes") or []
+            note = last[-1] if last else title
+            self.changed.emit("say", ("正在执行 · " if zh else "Working · ") + note[:140])
+        elif intent == "ask":
+            if not self.session or not self.client or not self.client._post_net(
+                "json", {"type": "quick.ask", "data": {"text": phrase}}
+            ):
+                self.changed.emit("say", "当前仅在本机执行，问答连接尚未建立。" if zh else "Local task only. Chat is offline.")
+                return False
+            self.changed.emit("say", "任务继续，正在回答…" if zh else "Answering while the task continues…")
+        return True
+
+    def clear_queue(self):
+        if self.queue:
+            self.queue.clear()
+            self.changed.emit("queued", 0)
+
+    def run_queued(self, completed_id):
+        if (
+            self.hidden or self.closed or not self.queue or not self.tasks
+            or self.tasks[0]["id"] != completed_id or self.tasks[0]["state"] != "done"
+            or self.pending or self.request_started or self.draining is not None or self.local_job
+        ):
+            return
+        phrase = self.queue.pop(0)
+        self.changed.emit("queued", len(self.queue))
+        if not self.request("text", phrase):
+            self.clear_queue()
+            self.changed.emit("restore", phrase)
+
     def interrupt(self, replacement=None):
         """Cancel first, then let only the newest request acquire the desktop."""
+        self.clear_queue()
         self.discard_choices()
         self.recent_window = None
         self.replacement = replacement
@@ -414,6 +512,9 @@ class Bridge(QObject):
             return False
         if not self.client:
             self.client = transport.Client(self.incoming)
+        if "dock" in self.windows:
+            self.client.dock_hwnd = int(self.windows["dock"].winId())
+            self.client.prior_window = self.prior_window
         if opening:
             return self.start_opening(text, opening)
         if not self.session or self.client.out_queue is None:
@@ -514,6 +615,40 @@ class Bridge(QObject):
     def process(self, kind, data):
         if self.closed:
             return
+        if kind == "manual_pause":
+            if not self.hidden and self.tasks and self.tasks[0]["id"] == data["rowkey"] and self.tasks[0]["state"] == "active":
+                self.tasks[0]["paused"] = data["active"]
+                self.changed.emit("history", self.tasks)
+                self.changed.emit("manual_pause", data["active"])
+            return
+        if kind == "flow_receipt":
+            if self.hidden or not self.tasks or self.tasks[0]["id"] != data["rowkey"] or self.tasks[0]["state"] != "active":
+                return
+            row, op, detail = self.tasks[0], data["operation"], data["detail"]
+            names = {
+                "select": "已选择", "check": "已勾选", "uncheck": "已取消勾选", "fill": "已填写",
+                "press": "已点击", "wait": "已出现", "track": "已核对点击次数", "read": "已读取当前网页",
+                "link": "已打开链接", "export": "已保存并核对",
+            }
+            label = names.get(op, op) if self.config["zh"] else op.capitalize()
+            if op == "export":
+                row["artifact"] = detail
+                detail = ("文档" if self.config["zh"] else "Documents") + "\\MiniSkydive\\" + detail
+            note = label + (" · " + detail if detail else "")
+            row.setdefault("verified", []).append("✓ " + note)
+            row["notes"].append("✓ " + note)
+            self.changed.emit("history", self.tasks)
+            self.changed.emit("receipt", note)
+            return
+        if kind == "aside":
+            if not self.hidden and self.tasks and self.tasks[0]["id"] == data["rowkey"] and self.tasks[0]["state"] == "active":
+                self.aside(data["kind_name"], data["text"])
+            return
+        if kind == "aside_answer":
+            if not self.hidden:
+                self.changed.emit("say", data or ("问答超时或不可用，原任务不受影响。" if self.config["zh"]
+                                                  else "Answer unavailable. Your task is unaffected."))
+            return
         if kind == "interrupted":
             if self.draining == data:
                 self.resume_latest()
@@ -572,6 +707,7 @@ class Bridge(QObject):
         elif kind == "status":
             name = data[0] if isinstance(data, list) else data
             if name in ("Offline", "Reconnecting"):
+                self.clear_queue()
                 if isinstance(self.draining, int):
                     if self.replacement:
                         self.changed.emit("restore", self.replacement[1])
@@ -603,12 +739,13 @@ class Bridge(QObject):
                 del self.tasks[40:]
             row["title"] = str(data.get("title") or data.get("goal") or row["title"])
             row["state"] = str(data.get("state") or row["state"])
-            if data.get("outcome") in ("completed_unverified", "unverified"):
+            row["canPause"] = bool(data.get("quick_flow") and row["state"] == "active")
+            if data.get("outcome") in ("completed_unverified", "unverified", "partial", "waiting_user", "taken_over"):
                 row["state"] = data["outcome"]
                 row["retryable"] = False
             notes = data.get("notes", [])
             if notes:
-                row["notes"] = [str(n) for n in notes]
+                row["notes"] = [*row.get("verified", []), *(str(n) for n in notes)]
             elif data.get("note"):
                 row["notes"].append(str(data.get("note")))
             if data.get("outcome") == "error":
@@ -617,6 +754,11 @@ class Bridge(QObject):
                 row.update(task_status.failure(data, self.config["zh"], not self.hidden and row is self.tasks[0]))
                 if row["failureText"] not in row["notes"]:
                     row["notes"].append(row["failureText"])
+            if row is self.tasks[0] and self.queue:
+                if row["state"] == "done":
+                    QTimer.singleShot(0, lambda: self.run_queued(key))
+                elif row["state"] != "active":
+                    self.clear_queue()
             self.changed.emit("history", self.tasks)
             data = row
         elif kind == "display_bounds":
@@ -666,6 +808,7 @@ class Bridge(QObject):
 
     def disconnect_model(self):
         """Start the next provider with fresh session context. Never block rendering on shutdown."""
+        self.clear_queue()
         old, self.client = self.client, None
         if old:
             old.ui_queue.signal = None
@@ -681,7 +824,7 @@ class Bridge(QObject):
             current = self.config["modelProfiles"][0]["id"]
             switching = (
                 record.get("profileId", current) != current or bool(record.get("token"))
-                or any(k in record and record[k] != self.config[k] for k in ("dialect", "url", "model"))
+                or any(k in record and record[k] != self.config.get(k) for k in ("dialect", "url", "model", "reasoning_effort"))
             )
             if switching and (
                 self.live or self.pending or self.draining is not None or self.request_started is not None
@@ -693,6 +836,7 @@ class Bridge(QObject):
                 self.config["modelProfiles"] = [dict(
                     id="default", name=record.get("profileName", "Local"), url=self.config["url"],
                     model=self.config["model"], dialect=self.config["dialect"], hasKey=False,
+                    reasoning_effort=self.config.get("reasoning_effort", "auto"),
                 )]
                 self.config["zh"] = transport.ms.resolve_language(self.config["ui_language"]) == "zh-CN"
             else:
@@ -761,6 +905,8 @@ class Bridge(QObject):
         if self.closed:
             return
         self.closed = True
+        self.focus_timer.stop()
+        self.queue.clear()
         self.pending_choices = None
         if self.opening:
             self.opening.cancel.set()

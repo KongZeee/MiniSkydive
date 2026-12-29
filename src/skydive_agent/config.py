@@ -73,6 +73,7 @@ class LLMConfig:
     fast_reasoning_effort: str = "low"  # Top-level `reasoning_effort` for endpoints that cannot disable thinking (e.g. Kimi K3)
     reflect_reasoning_effort: str = "low"
     reflect_effort_int: int | None = 25
+    reasoning_effort: str = "auto"  # Optional per-profile override shared by actions and verification.
 
     def api_key(self) -> str | None:
         if self.api_key_cleared:

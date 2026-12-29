@@ -22,16 +22,51 @@
 | 退出 | 悬浮条的 ×、托盘菜单的「退出」或悬浮条聚焦时按 Ctrl+Q |
 | 打开设置 | 调节滑杆图标或 Ctrl+, |
 | 执行中改口 | 输入新指令并按 Enter 或点蓝色箭头。已开启语音时也可直接开口 |
+| 暂停和继续 | 在支持的任务中点暂停或播放按钮，也可说「暂停任务」「继续」 |
+| 询问进度 | 「做到哪了」会显示最近核对的一步，不调用模型 |
+| 并行问答 | 「什么是矢量图」或输入 `/ask 问题`。仅发送问题，不向问答线程提供屏幕或操作工具 |
+| 追加任务 | 「做完再打开计算器」或输入 `/next 指令`。仅当前一项成功时继续，最多等待六项 |
 | 停止任务 | 悬浮条聚焦时按 Esc、点红色按钮，或说「停止操作」 |
 | 重试 | 超时提示或「任务记录」里的「重试」按钮 |
 
 ### 插话和改口
 
-程序启动时不会打开麦克风。需要语音打断时，先点左侧声波开启监听。语音关闭时也可以直接打字改口，编辑草稿不会停止任务，提交才会切换。旧操作退出前连续改口，只保留最新一条。如果 4 秒内未确认退出，新指令不会自动执行，输入框有空时会恢复草稿。已交给 Windows 的点击、打开应用或已输入的文字无法撤回。
+程序启动时不会打开麦克风。需要语音打断时，先点左侧声波开启监听。新版 Windows 连续操作期间，开始打字或使用中文输入法组词会暂缓下一步。清空草稿可继续，提交新指令会停止旧任务并清空队列。需要强制替换时可输入 `/now 新指令`。旧操作退出前连续改口，只保留最新一条。如果 4 秒内未确认退出，输入框有空时会恢复草稿。已经交给 Windows 的操作无法撤回。
+
+先说「暂停任务」可暂缓后续操作，保留当前进度和队列。「继续」时会重新查找控件或依据新画面决策。窗口被接管、结果不确定或发生超时时，查看任务记录后再决定下一步。Esc、红色停止按钮、「停止」以及隐藏窗口都会终止任务。
 
 使用本地语音识别时，程序一检测到说话就暂停后续操作和语音播报。悬浮条显示临时识别结果，等整句话说完才决定下一步。「停一下」「取消当前任务」等整句会在本机处理，「停止播放音乐」仍按正常指令理解。想可靠地立即停止时请用红色按钮。识别失败会停下并提示重说，短语气词可能让原操作继续。切换到服务商自己的实时语音模式时，分句和打断由相应服务处理。
 
 本地 Silero 和 SenseVoice 组合会在内存中保留起音前最多 96 毫秒，在安静句尾提前识别一次。继续说话时会丢弃这个候选结果。关闭监听时会清空本轮的音频缓冲区。此项预处理不会启动新的云端模型请求。
+
+### Windows 连续操作
+
+在「桌面控制」中启用「加速指令和连续导航」「在本机打开或切换常用应用」「在本机识别窗口文字并执行多步指令」。功能需要 Windows、Quick 自己启动的后端和实际控制模式。旧客户端、演示模式及 Android 不会获得这些工具。
+
+| 可以尝试的目标 | 程序如何核对 |
+|---|---|
+| 启用自动换行，标题设为周报 | 明确的状态组合可跳过模型。只操作前台窗口里唯一匹配的控件，只写空输入框，不按回车。 |
+| 读取这个网页的正文并整理成 Word 文档 | 打开网站直达开关。读取前台浏览器可见的文字和链接名称。页面文字按外部数据处理，云端任务可能发送文字和画面。 |
+| 新建 Excel 表格和折线图，记录一月 13、二月 25、三月 19 的雨量 | 用结构化数据生成文件，重开检查单元格和图表。也支持新建 Word 文档和 PowerPoint 演示文稿。 |
+| 连续点击这个移动的图标 4 次 | 目标要有独特的纹理，点击后消失或移动。每次先用两帧确认位置，再核对旧位置已变化。支持指定 2 至 12 次，无法确认会停下。 |
+
+模型发回完整动作就可以开始执行。每组最多六个带条件的动作，前一步通过本机检查后才会执行下一步。不同任务不会同时控制键鼠。模型延迟、网络和目标程序响应仍会影响总耗时。没有可核对名称的界面可能需要逐步看图。已发送但不能核实的操作不会自动重试。
+
+Quick 在当前连接的内存中临时保留最多 12 张、合计不超过 6 MB 的已发送截图，按帧号检查目标。切换显示器、结束对应任务或断开连接时会清空这份缓存。本机前瞻识别另保留一个最新画面，只有重新捕获的画面一致时才使用文字结果。不会为预读额外上传图片。后端原有历史记录设置仍然适用。
+
+Office 文件保存在系统「文档」下的 MiniSkydive 文件夹。每次创建新文件，写入成功后才发布。任务记录中可打开所在文件夹。本工具不读取或覆盖旧文档，不执行公式、脚本或宏。文件检查能核对结构和写入内容，无法判断模型给出的事实是否正确。
+
+### 选择思考强度
+
+在「模型连接」中选档位，再点「保存并应用」。每个配置单独保存。旧配置和新建配置默认使用「自动」。改档位不会清空配置的历史，也不需要重新填写原地址的密钥。切换前请停止当前任务并暂停语音。
+
+| 选项 | 效果 |
+|---|---|
+| 自动 | 保留原有动作、读屏和复核策略 |
+| 不思考 | 请求服务关闭推理。需要推理的模型可能拒绝或忽略请求 |
+| Minimal、Low、Medium、High、XHigh、Max | 请求相应强度，覆盖动作、复核和并行问答。高强度可能增加耗时、输出上限和费用 |
+
+HTTP 接口支持哪些档位由模型和服务决定。DeepSeek 的 Minimal、Low 映射为 low，Medium、High、XHigh 映射为 high，Max 映射为 max。百炼接口使用思考预算。Qwen HTTP 部署可能只支持开关。普通兼容接口使用 reasoning_effort。明确拒绝参数时请切换到「自动」或服务支持的档位。实时语音协议由服务端管理。纯本机指令不调用模型。
 
 ### 保存和切换模型配置
 
@@ -124,6 +159,16 @@ Use the PowerShell commands above from the checkout root. The first command prep
 The microphone starts paused. Select a vision model and endpoint in Settings before submitting requests. A cloud provider can receive screen images and instructions. Both clients use the same settings file.
 
 Click **−** to stop the current task, pause voice input and hide to the tray. Click the tray icon to restore. **Ctrl+Alt+M** toggles visibility, with **Ctrl+Alt+F9** as a fallback. Click **×** on the bar to quit. The tray menu also offers Quit.
+
+### Interruptible Windows tasks
+
+Keep local app commands, multi-step workflows and acceleration enabled. On the Quick-owned Windows backend, supported directives can start after the first complete model record. Up to six named operations run serially with live readback. An explicit set of control states can run locally without inference. Use **Pause** and **Resume** to hold the next operation. Typing and speaking also hold dispatch until the draft clears, a question is routed or a new request replaces the task.
+
+Use `/ask question` for an independent text-only answer, `/next task` for the success-only queue, and `/now task` to replace. Stop clears the queue. Already delivered input cannot be undone. The browser reader can send visible page text to the selected model. Document tools create unique, verified .xlsx, .docx or .pptx files under **Documents / MiniSkydive**. Use History to open the folder.
+
+### Reasoning effort
+
+Choose **Auto**, **Off**, **Minimal**, **Low**, **Medium**, **High**, **XHigh** or **Max** in Connection, then save. Each profile retains its selection. Auto preserves the existing split between actions and verification. Explicit levels apply to HTTP actions, observations, reflection and parallel answers. Support varies by provider. Higher efforts can increase latency and cost. Local-only operations bypass inference.
 
 ### Model profiles
 

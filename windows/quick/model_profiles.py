@@ -6,6 +6,8 @@ import uuid
 from ctypes import wintypes as wt
 from urllib.parse import urlsplit
 
+from skydive_agent.llm.effort import EFFORTS, parse
+
 if __package__:
     from . import model_catalog
 else:
@@ -53,6 +55,7 @@ def _binding(item):
 
 def _archive(item):
     result = {k: item[k] for k in _PUBLIC}
+    result["reasoning_effort"] = item.get("reasoning_effort", "auto")
     result["history_scope"] = item.get("history_scope", "")
     if item.get("inherit"):
         result["inherit"] = True
@@ -95,6 +98,7 @@ def _profiles(state, llm):
         "url": url,
         "dialect": state.get("dialect") or llm.dialect,
         "model": state.get("model") or llm.model,
+        "reasoning_effort": state.get("reasoning_effort", getattr(llm, "reasoning_effort", "auto")),
         "token": state.get("token") or "",
         "protected_key": state.get("quick_protected_key", ""),
         "inherit": "token" not in state and not state.get("quick_protected_key"),
@@ -117,6 +121,7 @@ def options(state, llm):
     return [
         {
             **{k: item[k] for k in _PUBLIC},
+            "reasoning_effort": item.get("reasoning_effort") if item.get("reasoning_effort") in EFFORTS else "auto",
             "hasKey": bool(
                 item.get("token")
                 or item.get("protected_key")
@@ -174,6 +179,9 @@ def activate(state, llm, record, profile_id=None, name=None):
     if not all(target.values()) or target["dialect"] not in {"deepseek", "qwen4", "openai_realtime", "gemini_live"}:
         raise ValueError("profile")
     key = record.get("token", "")
+    target["reasoning_effort"] = parse(record.get("reasoning_effort", (selected or {}).get("reasoning_effort", "auto")))
+    if target["dialect"] in ("openai_realtime", "gemini_live"):
+        target["reasoning_effort"] = "auto"
     inherit = False
     if selected and not key:
         key = _key(selected, llm)

@@ -38,6 +38,8 @@ from ..actions.executor import (
 )
 from ..actions.parser import match_instant_clear, match_instant_partial_prep
 from ..agent.duplex import LocalEndpoint, is_stop_request, recheck_short_stop
+from ..agent.quick_conversation import Aside, route
+from ..agent.quick_flow import resolve_correction
 from ..agent.runtime import SkyDiveRuntime, _OVERLAY_VERBS
 from ..audio.vad import SileroVAD
 from ..context.history_store import HistoryStore, frame_retention_from_config
@@ -336,12 +338,36 @@ class _SkydiveWireExecutor:
             self._alt_executors[key] = ex
         if target == "windows" and self._session.runtime.duplex_control and hasattr(ex, "input_cancelled"):
             rt = self._session.runtime
-            ex.input_cancelled = lambda: rt._cancel_event.is_set() or not rt._resume_event.is_set()
+            ex.input_cancelled = lambda: rt._cancel_event.is_set() or rt.dispatch_paused()
         return ex
 
     async def execute(self, cmd: ActionCommand, frame: ScreenFrame | None) -> ActionResult:
         t0 = time.perf_counter()
         verb = cmd.verb.lower()
+
+        if verb == "flow":
+            session = self._session
+            if not (session.runtime.quick_flow and session.mode == "drive" and session._active_task_id and frame):
+                return ActionResult(cmd, ok=False, error="flow_disabled", receipt={"status": "waiting"})
+            # Runtime history has its own sequence numbers. Match the original
+            # publication timestamp so new live frames cannot rebase a visual target.
+            origin = session._published_for(frame)
+            frame_seq = origin.seq if origin else None
+            if cmd.args["record"][0] == "track" and frame_seq is None:
+                return ActionResult(cmd, ok=False, error="stale_frame", receipt={"status": "missing"})
+            cid = session.next_cmd_id()
+            ack = await session.request_cmd(cid, {
+                "cmd_id": cid, "flow": cmd.args["record"], "flow_task": session._active_task_id,
+                "size": [frame.width, frame.height], "frame_seq": frame_seq, "mode": "drive",
+            }, timeout=16.0 if cmd.args["record"][0] == "track" else 8.0)
+            receipt = (ack or {}).get("receipt")
+            if not isinstance(receipt, dict):
+                receipt = {"status": "unknown"}
+            ok = bool(ack and ack.get("ok") is True and receipt.get("status") == "verified")
+            if not ok and receipt.get("status") == "verified":
+                receipt = {"status": "unknown"}
+            return ActionResult(cmd, ok=ok, error=None if ok else "flow_unconfirmed",
+                                receipt=receipt, elapsed_ms=(time.perf_counter()-t0)*1000)
 
         if verb == "nav":
             if not self._session.runtime.guarded_navigation or not self._session._should_pull_after_wait():
@@ -472,6 +498,12 @@ class _SkydiveWireExecutor:
             return await self._local_executor().execute(cmd, frame)
 
         use_frame = self._session.latest_app_frame or frame
+        wire_seq = self._session.latest_app_seq
+        if self._session.runtime.quick_flow and frame and verb in ("click", "double_click", "right_click"):
+            observed = self._session._published_for(frame)
+            if not observed:
+                return ActionResult(cmd, ok=False, error="visual_target_changed")
+            use_frame, wire_seq = observed, observed.seq
         wire_line, target = translate_command_to_skydive(
             cmd,
             use_frame,
@@ -496,8 +528,8 @@ class _SkydiveWireExecutor:
         item: dict[str, Any] = {
             "cmd_id": cmd_id,
             "line": wire_line,
-            "seq": self._session.latest_app_seq,
-            "frame_seq": self._session.latest_app_seq,
+            "seq": wire_seq,
+            "frame_seq": wire_seq,
             "mode": self._session.mode,
         }
         if target is not None:
@@ -606,6 +638,8 @@ class SkydiveAppSession:
         self._ignore_voice_tail = False
         self._local_endpoint = LocalEndpoint()
         self._text_ticket: tuple[int, int] | None = None
+        self._aside = Aside()
+        self._previous_quick_goal = ""
         self._hearing = False
         self._early_dispatch_tasks: set[asyncio.Task[Any]] = set()
         self._partial_asr_task: asyncio.Task[Any] | None = None
@@ -626,6 +660,7 @@ class SkydiveAppSession:
         self._last_app_frame_at: float = 0.0
         self.client_capabilities: set[str] = set()
         self._app_frames_by_seq: dict[int, ScreenFrame] = {}
+        self._quick_sources: dict[float, ScreenFrame] = {}
         self._fresh_frame_futures: dict[str, asyncio.Future[ScreenFrame | None]] = {}
         self._local_watch_seq: int = 0
         self._local_watch_prev_gray: np.ndarray | None = None
@@ -829,6 +864,12 @@ class SkydiveAppSession:
             display_target=cfg_a.display_target,
         )
 
+    def _published_for(self, frame: ScreenFrame) -> ScreenFrame | None:
+        current = self.latest_app_frame
+        if current and current.ts == frame.ts:
+            return current
+        return self._quick_sources.get(frame.ts)
+
     def _provide_latest_frame(self, seq: int) -> ScreenFrame:
         max_edge = max(640, self.runtime.cfg.agent.watch_max_edge)
         quality = getattr(self.runtime.cfg.agent, "jpeg_quality", 48)
@@ -1017,6 +1058,8 @@ class SkydiveAppSession:
         closed_ids: list[str] = []
 
         async def _finalize_rec(tid: str, rec: dict[str, Any]) -> None:
+            if eff_outcome == "superseded" and "quick_flow_v1" in self.client_capabilities:
+                self._previous_quick_goal = str(rec.get("title") or "")[:512]
             rec["state"] = final_state
             rec["outcome"] = eff_outcome
             if reason:
@@ -1063,7 +1106,7 @@ class SkydiveAppSession:
                     else:
                         self._consecutive_watch_noops = 0
                 if verb != "noop":
-                    await self.set_label("Working", detail="Action")
+                    await self.set_label("Working", detail="LocalAction" if verb == "flow" else "Action")
             elif ev.type == "reflection.started":
                 await self.set_label("Working", detail="Verifying" if ev.data.get("verifying") else "Planning")
             elif ev.type == "history.recalling":
@@ -1152,11 +1195,41 @@ class SkydiveAppSession:
         except Exception:
             pass
 
+    def _ask_alongside(self, question: str) -> None:
+        async def reply(text):
+            await self.emit("quick.answer", text=text or "", ok=bool(text))
+
+        async def progress(text):
+            await self.emit("quick.answer", text=text, partial=True, ok=True)
+
+        self._aside.ask(self.runtime.llm, question, reply, progress)
+
+    async def _pause_quick(self, active):
+        self.runtime.hold_manually(active)
+        await self.emit("quick.paused", task_id=self._active_task_id, active=active)
+
     async def _start_task(self, text: str, *, source: str, local_opened: str = "") -> None:
         goal = text.strip()
         if not goal:
             return
         await self.interrupt_tts("new_input")
+        quick = self.runtime.duplex_control and "quick_flow_v1" in self.client_capabilities
+        if quick and source == "voice" and self._active_task_id:
+            intent, phrase = route(goal)
+            if self.runtime.quick_flow and intent in ("pause", "resume"):
+                await self._pause_quick(intent == "pause")
+                self.runtime.set_soft_pause(False)
+                await self.set_label("Working", "Action")
+                return
+            if intent in ("ask", "queue", "progress", "ignore"):
+                if intent == "ask":
+                    self._ask_alongside(phrase)
+                elif intent != "ignore":
+                    await self.emit("quick.aside", kind_name=intent, text=phrase, task_id=self._active_task_id)
+                self.runtime.set_soft_pause(False)
+                await self.set_label("Working", "Action")
+                return
+        self._aside.cancel()
         self._watch_paused_by_escape = False
         self._consecutive_watch_noops = 0
         # If an early-action preparatory step from THIS utterance is nearly done, let it land cleanly
@@ -1180,6 +1253,8 @@ class SkydiveAppSession:
         if not self.runtime.is_idle:
             await self.runtime.stop_current(reason="superseded_by_new_input")
         await self._close_active_tasks("stopped", outcome="superseded", reason="superseded_by_new_input")
+        previous, self._previous_quick_goal = self._previous_quick_goal, ""
+        self.runtime.quick_correction = previous if quick and route(goal)[0] == "amend" else ""
         # Never wipe ink that was JUST drawn mid-speech during this exact same voice utterance!
         keep_utterance_ink = (source == "voice" and self._utterance_emitted_ink)
         if self._has_emitted_ink and not keep_utterance_ink and not match_instant_clear(goal):
@@ -1205,10 +1280,23 @@ class SkydiveAppSession:
             await self._ensure_realtime_bridge().submit_text(goal)
             return
         self.runtime.live_fast_action = self.live_on and self.client_state.get("duplex_fast") is True
+        self.runtime.quick_flow = (
+            self.runtime.duplex_control and self.mode == "drive" and not self.runtime.cfg.agent.dry_run
+            and self._resolved_target() == "windows" and "quick_flow_v1" in self.client_capabilities
+            and self.client_state.get("quick_flow") is True and source in ("text", "voice")
+        )
+        self.runtime.quick_direct = self.runtime.quick_flow and self.client_state.get("quick_direct") is True
+        if self.runtime.quick_direct and self.runtime.quick_correction:
+            resolved = resolve_correction(self.runtime.quick_correction, goal)
+            if resolved:
+                goal = resolved
+                self.runtime.quick_correction = ""
         self._task_serial += 1
         tid = str(self._task_serial)
         self._active_task_id = tid
         rec = {"task_id": tid, "title": goal, "state": "active", "notes": []}
+        if self.runtime.quick_flow:
+            rec["quick_flow"] = True
         self._tasks[tid] = rec
         await self.emit("task.updated", **rec)
         await self.set_label("Working", detail="Action")
@@ -1242,6 +1330,8 @@ class SkydiveAppSession:
             self.runtime.vad.reset()
 
     async def _voice_stop(self, *, unclear: bool = False) -> None:
+        self._aside.cancel()
+        self._previous_quick_goal = ""
         self._hearing = False
         self._watch_paused_by_escape = True
         self._pending_asr_elapsed_ms = None
@@ -1339,7 +1429,10 @@ class SkydiveAppSession:
                         return
                 transcript = asr_ev.text.strip()
                 print(f"[ASR] {asr_ev.elapsed_ms:.0f}ms -> {transcript!r}", flush=True)
-                if self.runtime.duplex_control and is_stop_request(transcript):
+                pausing = (
+                    self.runtime.quick_flow and self._active_task_id and route(transcript)[0] == "pause"
+                )
+                if self.runtime.duplex_control and is_stop_request(transcript) and not pausing:
                     await self.emit("live.transcript", role="user", text=transcript, final=True)
                     if cancel_gen == self._speech_cancel_gen:
                         await self._voice_stop()
@@ -1403,6 +1496,12 @@ class SkydiveAppSession:
             except Exception:
                 return
             frame = ScreenFrame(jpeg_bytes=payload, width=w, height=h, seq=seq)
+            if "quick_flow_v1" in self.client_capabilities:
+                # Completed on-demand reads pop the binary frame before the
+                # model replies. Preserve the wire identity, not a second JPEG.
+                self._quick_sources[frame.ts] = ScreenFrame(b"", w, h, seq=seq, ts=frame.ts)
+                if len(self._quick_sources) > 12:
+                    self._quick_sources.pop(next(iter(self._quick_sources)))
             self._app_frames_by_seq[seq] = frame
             if len(self._app_frames_by_seq) > 64:
                 for old_seq in sorted(self._app_frames_by_seq)[:-64]:
@@ -1685,6 +1784,22 @@ class SkydiveAppSession:
                     await self._change_drive_mode(True)
             return
 
+        if etype == "quick.pause" and self.runtime.duplex_control and self.runtime.quick_flow:
+            if self._active_task_id and d.get("task_id") == self._active_task_id and type(d.get("active")) is bool:
+                await self._pause_quick(d["active"])
+            return
+
+        if etype == "quick.typing" and self.runtime.duplex_control and "quick_flow_v1" in self.client_capabilities:
+            if self._active_task_id and d.get("task_id") == self._active_task_id and type(d.get("active")) is bool:
+                self.runtime.hold_for_typing(d["active"])
+            return
+
+        if etype == "quick.ask" and self.runtime.duplex_control and "quick_flow_v1" in self.client_capabilities:
+            question = str(d.get("text") or "").strip()
+            if question:
+                self._ask_alongside(question)
+            return
+
         if etype == "input.text.append":
             text = str(d.get("text") or "").strip()
             if text:
@@ -1783,6 +1898,8 @@ class SkydiveAppSession:
             return
 
         if etype == "computer.input.nack":
+            self._aside.cancel()
+            self._previous_quick_goal = ""
             revision = d.get("control_revision")
             duplex = "duplex_control" in self.client_capabilities and isinstance(revision, int)
             replacing = duplex and d.get("scope") == "replace"
@@ -2064,6 +2181,9 @@ class SkydiveAppSession:
                 await asyncio.gather(self._tts_synth_task, return_exceptions=True)
             self._tts_synth_task = None
             self._discard_pending_speech()
+            aside = self._aside.cancel()
+            if aside:
+                await asyncio.gather(aside, return_exceptions=True)
             if self._realtime is not None:
                 await self._realtime.aclose()
                 self._realtime = None

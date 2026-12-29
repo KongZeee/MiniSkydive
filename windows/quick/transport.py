@@ -11,6 +11,7 @@ from pathlib import Path
 from urllib.request import Request
 
 import guarded_ui
+import flow_desktop
 import miniskydive_win as ms
 import model_catalog
 import model_profiles
@@ -32,6 +33,7 @@ def preferences():
         dialect=cfg.llm.dialect,
         url=cfg.llm.base_url,
         model=cfg.llm.model,
+        reasoning_effort=getattr(cfg.llm, "reasoning_effort", "auto"),
         asr_mode=cfg.asr.mode,
         asr_profile=cfg.asr.local_profile,
         asr_endpoint=cfg.asr.endpoint,
@@ -57,6 +59,7 @@ def preferences():
     s = ms._load_saved_win_settings()
     c.update({k: s[k] for k in c if k in s})
     c["modelProfiles"] = model_profiles.options(s, cfg.llm)
+    c["reasoning_effort"] = c["modelProfiles"][0]["reasoning_effort"]
     c["hasKey"] = c["modelProfiles"][0]["hasKey"]
     c["hasAsrKey"] = bool(s.get("asr_api_key") or cfg.asr.api_key())
     c["zh"] = ms.resolve_language(c["ui_language"]) == "zh-CN"
@@ -133,7 +136,7 @@ def save_options(fields):
             raise ValueError("newkey")
         if record.get("url") and not record["url"].startswith(("https://", "http://", "ws://", "wss://")):
             raise ValueError("url")
-        connection = {k: record.pop(k) for k in ("dialect", "model", "url", "token") if k in record}
+        connection = {k: record.pop(k) for k in ("dialect", "model", "url", "token", "reasoning_effort") if k in record}
         if connection or "profileId" in fields:
             llm = load_config(PROFILE).llm
             model_profiles.activate(
@@ -171,7 +174,13 @@ class Client(ms.MiniSkydiveWindowsClient):
     No Tk window / Tk timer is constructed. Connect only on a user request.
     """
 
-    extra_capabilities = ("action_wait", "guarded_navigation", "duplex_control")
+    extra_capabilities = ("action_wait", "guarded_navigation", "duplex_control", "quick_flow_v1")
+    flow = None
+    allow_flow = False
+    allow_direct = False
+    typing_task = None
+    manual_hold = False
+    visual_publisher = None
     audio_block_s = 0.020
     parse_navigation = staticmethod(navigation)
 
@@ -189,6 +198,8 @@ class Client(ms.MiniSkydiveWindowsClient):
         self.tts_player = ms.LocalDesktopTTSPlayer()
         self.session_id = ""
         self.navigation = None
+        self.flow = self.prior_window = None
+        self.dock_hwnd = 0
         self.origin_x, self.origin_y, self.screen_w, self.screen_h = ms.get_windows_primary_bounds()
         self.executor = ms.WindowsExecutor(coord_space="pixel", display_target="auto")
         self.executor.input_cancelled = self.input_blocked
@@ -206,6 +217,15 @@ class Client(ms.MiniSkydiveWindowsClient):
         self.tts_enabled = p["tts_enabled"]
         self.virtual_cursor_enabled = p["virtual_cursor"]
         self.allow_navigation = p.get("guarded_navigation", True) is True and p["device_target"] == "windows"
+        self.allow_flow = (
+            self.allow_navigation and p.get("local_workflows", True) is True and p.get("local_app_commands", True) is True
+        )
+        self.allow_direct = self.allow_flow and p.get("local_app_commands") is True
+        self.allow_web = p.get("local_web_commands", True) is True
+        if not self.allow_flow:
+            self._end_flow()
+            if self.visual_publisher:
+                self.visual_publisher.clear_visual()
         if not self.allow_navigation:
             self._cancel_navigation()
 
@@ -214,8 +234,71 @@ class Client(ms.MiniSkydiveWindowsClient):
             self.navigation.cancel.set()
             self.navigation = None
 
+    def _end_flow(self):
+        self.manual_hold = False
+        self.typing_task = None
+        current, self.flow = self.flow, None
+        if current:
+            current.close()
+            publisher = self.visual_publisher
+            if publisher:
+                publisher.clear_visual()
+
+    def retain_visual(self):
+        return self.allow_flow and self.owns_backend and not self.control_hold and not self.stop_flag.is_set()
+
+    def _capture_flow(self):
+        return ms.capture_windows_screen(max_edge=self.max_edge, jpeg_quality=self.jpeg_quality,
+                                         seq=0, display_target=self.display_target)
+
+    async def execute_flow(self, item, frames):
+        run = self.flow
+        if run and run.task_id == item.get("flow_task") and not self.control_hold and self.input_blocked():
+            return {"status": "held", "sent": False}
+        if not self.owns_backend or not self.allow_flow or not run or self.input_blocked():
+            return {"status": "waiting"}
+        if not self.allow_web and isinstance(item.get("flow"), list) and item["flow"][:1] in (["link"], ["read"]):
+            return {"status": "waiting"}
+        result = await run.execute(item, frames)
+        if result.get("status") == "verified" and self.flow is run:
+            record = item["flow"]
+            op = record[0]
+            detail = result.get("artifact") or result.get("count") or (record[1] if len(record) > 1 else "")
+            self.ui_queue.put(("flow_receipt", {
+                "rowkey": ms._session_task_id({"session": self.session_id, "task_id": run.task_id}),
+                "operation": "uncheck" if op == "check" and not record[2] else op,
+                "detail": str(detail),
+            }))
+        return result
+
+    def set_typing(self, active):
+        run = self.flow
+        if not run or self.control_hold or active == bool(self.typing_task):
+            return False
+        if not active and self.typing_task != run.task_id:
+            return False
+        if not active:
+            run.return_from_editor()
+        self.typing_task = run.task_id if active else None
+        run.vision.invalidate()
+        return self._post_net("json", {"type": "quick.typing", "data": {
+            "task_id": run.task_id, "active": active,
+        }})
+
+    def pause_task(self, active):
+        run = self.flow
+        if not run or self.control_hold:
+            return False
+        previous = self.manual_hold
+        if active:
+            self.manual_hold = True
+        if self._post_net("json", {"type": "quick.pause", "data": {"task_id": run.task_id, "active": active}}):
+            return True
+        self.manual_hold = previous
+        return False
+
     def input_blocked(self):
-        return self.control_hold or self.voice_hold or self.stop_flag.is_set()
+        return self.control_hold or self.voice_hold or self.manual_hold or bool(self.typing_task) or self.stop_flag.is_set()
 
     def _post_net(self, kind, payload):
         if kind == "json" and payload.get("type") == "input.text.append":
@@ -234,7 +317,11 @@ class Client(ms.MiniSkydiveWindowsClient):
         """Keep input blocked until this socket confirms the old task is quiescent."""
         if kind == "session.created":
             self.voice_hold = self.control_hold = False
-            self._post_net("json", {"type": "client.state", "data": {"duplex_fast": self.allow_navigation}})
+            self._end_flow()
+            self._post_net("json", {"type": "client.state", "data": {
+                "duplex_fast": self.allow_navigation, "quick_flow": self.allow_flow and self.owns_backend,
+                "quick_direct": self.allow_direct and self.owns_backend,
+            }})
         if kind == "input.interrupted":
             if data.get("control_revision") == self.control_revision and self.control_hold:
                 self.voice_hold = self.control_hold = False
@@ -249,8 +336,40 @@ class Client(ms.MiniSkydiveWindowsClient):
             "computer.label.updated", "task.updated", "cursor.move", "touch.ripple", "error",
         ):
             return True
+        if kind == "quick.paused":
+            run = self.flow
+            if run and run.task_id == data.get("task_id") and not self.control_hold:
+                if not data["active"] and self.manual_hold:
+                    run.return_from_editor()
+                    run.refresh_required = True
+                self.manual_hold = bool(data["active"])
+                run.vision.invalidate()
+                self.ui_queue.put(("manual_pause", {
+                    "rowkey": ms._session_task_id({**data, "session": self.session_id}),
+                    "active": self.manual_hold,
+                }))
+            return True
+        if kind == "quick.answer":
+            if not self.control_hold:
+                self.ui_queue.put(("aside_answer", str(data.get("text") or "")))
+            return True
+        if kind == "quick.aside":
+            if not self.control_hold:
+                self.ui_queue.put(("aside", {**data, "rowkey": ms._session_task_id({**data, "session": self.session_id})}))
+            return True
+        if kind == "task.updated":
+            tid = data.get("task_id")
+            if (self.allow_flow and self.owns_backend and data.get("quick_flow") and data.get("state") == "active"
+                    and (self.flow is None or self.flow.task_id != tid)):
+                self._end_flow()
+                self.flow = flow_desktop.Run(self, tid, str(data.get("title", "")), self._capture_flow)
+                self.flow.start()
+            elif self.flow and self.flow.task_id == tid and data.get("state") != "active":
+                self._end_flow()
         if kind == "live.activity" and data.get("who") == "user":
             self.voice_hold = bool(data.get("active"))
+            if self.flow:
+                self.flow.vision.invalidate()
             if self.voice_hold:
                 self._cancel_navigation()
                 self.tts_player.stop()
@@ -267,6 +386,28 @@ class Client(ms.MiniSkydiveWindowsClient):
     async def _execute_frame_action(self, parsed, target, frames, frame_seq):
         if self.input_blocked():
             return False, "superseded"
+        run = self.flow
+        if run and run.refresh_required and parsed.verb in ("click", "double_click", "right_click", "drag",
+                                                           "hotkey", "type", "press", "scroll", "nav"):
+            run.refresh_required = False
+            # A buffered pixel/keyboard command is only valid before the pause.
+            # Named commands instead query their target and state afresh on dispatch.
+            return False, "visual_target_changed"
+        if run and parsed.verb in ("click", "double_click", "right_click"):
+            if run.lost():
+                return False, "desktop_taken_over"
+            try:
+                current = await asyncio.to_thread(
+                    run.vision.target_current, frames.observed(frame_seq), parsed.args["x"], parsed.args["y"],
+                )
+            except Exception:  # noqa: BLE001 - any capture provider failure must veto the click
+                current = False
+            if run.lost():
+                return False, "desktop_taken_over"
+            if not current:
+                return False, "visual_target_changed"
+        if run and parsed.verb in ("type", "hotkey", "press") and not run._bind():
+            return False, "desktop_taken_over"
         chain = self.navigation
         if parsed.verb == "nav":
             if not chain or self.live_on or self.stop_flag.is_set() or not self.allow_navigation:
@@ -289,6 +430,8 @@ class Client(ms.MiniSkydiveWindowsClient):
         if self.input_blocked():
             return False, "superseded"
         result = await super()._execute_frame_action(parsed, target, frames, frame_seq)
+        if run and run is self.flow and result[0] and parsed.verb not in ("wait", "say", "done", "noop"):
+            run.after_external_input()
         if result[0] and hwnd and chain is self.navigation:
             try:
                 chain.begin(desktop, hwnd)
@@ -320,7 +463,10 @@ class Client(ms.MiniSkydiveWindowsClient):
 
     def apply(self):
         if self.ws_url and self.out_queue is not None:
-            self._post_net("json", {"type": "client.state", "data": {"duplex_fast": self.allow_navigation}})
+            self._post_net("json", {"type": "client.state", "data": {
+                "duplex_fast": self.allow_navigation, "quick_flow": self.allow_flow and self.owns_backend,
+                "quick_direct": self.allow_direct and self.owns_backend,
+            }})
 
             def later():
                 self._hydrate_saved_settings_to_backend()
@@ -408,6 +554,7 @@ class Client(ms.MiniSkydiveWindowsClient):
                 log.error("Startup: %s", type(exc).__name__)
                 self.ui_queue.put(("status", "Offline"))
         finally:
+            self._end_flow()
             if self.proc and self.proc.poll() is None and not self.stop_flag.is_set():
                 self.proc.terminate()
             self.owns_backend = False
@@ -431,6 +578,7 @@ class Client(ms.MiniSkydiveWindowsClient):
 
     def interrupt(self, scope="replace"):
         self.control_hold = True
+        self._end_flow()
         self.control_revision += 1
         self._cancel_navigation()
         self.tts_player.stop()
@@ -446,6 +594,7 @@ class Client(ms.MiniSkydiveWindowsClient):
         return self.interrupt("user")
 
     def close(self):
+        self._end_flow()
         self._cancel_navigation()
         if not self.thread:
             return
