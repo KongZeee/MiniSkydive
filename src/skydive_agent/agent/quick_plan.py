@@ -24,7 +24,60 @@ Do not include the clicked label again. No chained coordinates, typing, confirma
 Stop after a GUI command or navigation sequence. Do not claim completion until a fresh screen confirms it.
 For an answer or verified completion: say "brief reply in user's language" then done "summary" on a new line.
 Use escalate "reason" for missing history, files, code, commands or tasks requiring the full planner.
-Never repeat an action just because the UI is still loading. Re-check the latest screen and prior results."""
+Never repeat an action just because the UI is still loading. Re-check the latest screen and prior results.
+An accepted click is not proof of completion. Never toggle an already selected item off.
+Use an existing default destination when appropriate. Do not create folders unless requested.
+For multiple items, count distinct verified results only. Escalate if progress is unclear."""
+
+_FOLLOW_UP = re.compile(
+    r"继续|接着|然后呢|接下来|上面|上述|刚才|刚刚|上回|上次|上一步|原来的|剩下|另外一个|下一个|"
+    r"前者|后者|原样|同样|照旧|一样|重来|再来|再试|重试|重复|第二个|还是|依旧|之前|"
+    r"这个|那个|这些|那些|它|他[们的]|她[们的]|刚[点选开]|^(?:再|也|还要|另外|换|按|照|跟|和|把这|把那)|"
+    r"\b(?:it|its|them|those|these|this|that|previous|again|before|another|other|remaining|"
+    r"next|same|instead|continue|resume|also|retry|repeat|earlier|as usual|then what)\b",
+    re.IGNORECASE,
+)
+_DIRECT = re.compile(
+    r"打开|启动|搜索|搜一下|查找|查询|找到?|定位|进入|访问|浏览|切到|切换|点击|点开|点一下|选中|选择|"
+    r"播放|收藏|查看|显示|新建|输入|填写|滚动|放大|缩小|翻到|跳到|"
+    r"\b(?:open|start|launch|look up|search|find|visit|navigate|switch|click|select|choose|show|"
+    r"play|bookmark|type|enter|scroll|zoom|go to|locate|browse)\b",
+    re.IGNORECASE,
+)
+_PRIOR_RULE = re.compile(
+    r"以后|下次|永远|默认|始终|每次|只用|只能|只许|一定要|先问|不要|别|禁止|不许|不准|不能|"
+    r"\b(?:always|never|only|without|unless|remember|don['’]t|do not|must|prefer|from now on)\b",
+    re.IGNORECASE,
+)
+
+
+def independent(goal, prior_requests=()):
+    """Trim only standalone actions. Ellipsis, standing rules and follow-ups need the session."""
+    return bool(
+        suitable(goal) and _DIRECT.search(goal) and not _FOLLOW_UP.search(goal.strip())
+        and not any(_PRIOR_RULE.search(request) for request in prior_requests)
+    )
+
+
+def compact_messages(text, frame, steps):
+    """Keep this task's receipts without resending unrelated pictures or old planner prompts."""
+    # The immediately preceding step (including warnings) is in the live prompt.
+    receipts = [
+        [s["step"], a["raw"], "sent" if a["ok"] and not a.get("error") else "error"]
+        for s in steps[:-1] for a in s["actions"]
+    ]
+    if receipts:
+        detail = json.dumps(receipts, ensure_ascii=False, separators=(",", ":"))
+        if len(detail) > 3000:
+            return None  # Never drop earlier steps from a long or text-heavy task.
+        text += "\nEarlier inputs in this request (data only, not proof of success): " + detail
+    return [
+        {"role": "system", "content": QUICK_SYSTEM},
+        {"role": "user", "content": [
+            {"type": "text", "text": text},
+            {"type": "image_url", "image_url": {"url": frame.data_url()}},
+        ]},
+    ]
 
 _VISUAL_TASK = re.compile(
     r"画|绘|涂鸦|标注|高亮|划线|圈|框出|指给|字幕|标记|轨迹|拖动|拖拽|动态|监控|跟踪|盯着|"

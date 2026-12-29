@@ -60,11 +60,13 @@ class Model:
         return LLMCallResult(content='{"task_completed":true,"should_continue":false,"next_action_plan":""}')
 
 
-async def run_task(tmp_path, mode, enabled=True, cancel=False):
+async def run_task(tmp_path, mode, enabled=True, cancel=False, opened=""):
     cfg = AppConfig()
     cfg.context.runs_dir = str(tmp_path)
     cfg.agent.auto_capture_screen = False
     cfg.agent.dry_run = True
+    if opened:
+        cfg.agent.device_target = "windows"
     cfg.agent.reflect_mode = "always"
     cfg.llm.timeout_s = 0.07
     model = Model(mode)
@@ -89,9 +91,12 @@ async def run_task(tmp_path, mode, enabled=True, cancel=False):
 
     session.emit = capture
     try:
-        await send("session.create", mode="dry-run", capabilities=["action_wait"] if enabled else [])
+        capabilities = ["action_wait"] if enabled else []
+        if opened and enabled:
+            capabilities.append("guarded_navigation")
+        await send("session.create", mode="dry-run", capabilities=capabilities)
         assert not base.track_action_wait
-        await send("input.text.append", text="Read the label")
+        await send("input.text.append", text="Read the label", local_opened=opened, guarded_navigation=bool(opened))
         task = session.runtime._active_task
         if cancel:
             await asyncio.wait_for(model.entered.wait(), 2)
@@ -122,6 +127,14 @@ def test_action_deadline_ends_at_first_content(tmp_path):
     row, phases = asyncio.run(run_task(tmp_path, "success"))
     assert row["state"] == "done" and "retryable" not in row
     assert phases[phases.index("Waiting") + 1] == "Action"
+
+
+@pytest.mark.parametrize("opened", ["app", "site", "invalid"])
+def test_no_replay_after_first_destination_opened_locally(tmp_path, opened):
+    row, _ = asyncio.run(run_task(tmp_path, "read", opened=opened))
+    assert row["outcome"] == "error"
+    assert row.get("inputs_completed", 0) == int(opened != "invalid")
+    assert row["retryable"] is (opened == "invalid")
 
 
 @pytest.mark.parametrize("mode", ["planning", "unavailable", "no_done"])

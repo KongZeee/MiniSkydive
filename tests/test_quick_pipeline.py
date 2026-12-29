@@ -126,13 +126,17 @@ async def simulate(tmp_path, scenario):
         pull_after_wait=lambda: scenario != "live",
     )
     rt.track_action_wait = scenario != "other"
-    rt.guarded_navigation = scenario in ("guarded_proxy", "dedup")
+    rt.guarded_navigation = scenario in ("guarded_proxy", "dedup", "followup", "preference")
     for i in range(1, 5):
         rt.memory.append_user("old", frame=frame(i))
         rt.memory.append_assistant("ok")
+    if scenario == "preference":
+        rt.memory.append_user("New user request (text): 以后只用左边窗口")
+        rt.memory.append_assistant("ok")
     try:
+        goal = {"compare": "对比之前的图片", "followup": "再打开那个文件夹"}.get(scenario, "Open the folder")
         await rt.submit_text(
-            "对比之前的图片" if scenario == "compare" else "Open the folder",
+            goal,
             source="voice" if scenario == "voice" else "text",
             wait=False,
         )
@@ -177,7 +181,18 @@ def test_recall_reenables_full_context(tmp_path):
 
 def test_guarded_proxy_uses_recent_images_for_ordinary_typed_requests(tmp_path):
     model, _ = asyncio.run(simulate(tmp_path, "guarded_proxy"))
+    assert [len(images(m)) for m in [*model.prompts, *model.reviews]] == [1, 1, 2]
+    assert all(len(m) == 2 and "Open the folder" in str(m) for m in model.prompts)
+    assert "click 32 42" in str(model.prompts[1][-1]["content"][0])
+    assert any(isinstance(m["content"], str) and m["content"].splitlines()[0].endswith("old")
+               for m in model.reviews[0] if m["role"] == "user")
+
+
+@pytest.mark.parametrize("scenario", ["followup", "preference"])
+def test_guarded_request_needing_history_preserves_it(tmp_path, scenario):
+    model, _ = asyncio.run(simulate(tmp_path, scenario))
     assert [len(images(m)) for m in [*model.prompts, *model.reviews]] == [2, 2, 2]
+    assert all(len(m) > 2 for m in model.prompts)
 
 
 def test_stop_cleans_up_inflight_capture(tmp_path):

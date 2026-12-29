@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -59,6 +60,18 @@ def _is_temperature_rejection(status_code: int, body: str) -> bool:
 
 def _valid_temperature(value: float | None) -> bool:
     return value is not None and value >= 0
+
+
+def _rejects_thinking_hint(status: int, body: str) -> bool:
+    """Match the optional top-level field, never enable_thinking or thinking_mode."""
+    text = body.lower()
+    return (
+        status in (400, 422) and re.search(r"(?<![a-z0-9_])thinking(?![a-z0-9_])", text) is not None
+        and any(term in text for term in (
+            "unsupported", "not supported", "does not support", "not allowed",
+            "unknown", "unrecognized", "extra_forbidden", "extra inputs", "unexpected", "不支持",
+        ))
+    )
 
 
 def _ensure_loopback_no_proxy() -> None:
@@ -137,6 +150,7 @@ class UnifiedDualModeLLM:
         self._uploaded_img_keys: set[str] = set()
         self._fallback_active: bool = False
         self._omit_temperature: bool = False
+        self._unsupported_thinking: set[tuple[str, str]] = set()
 
     def for_session(self, session_id: str) -> "UnifiedDualModeLLM":
         """Create a lightweight session-isolated client sharing the underlying HTTP pool."""
@@ -145,6 +159,7 @@ class UnifiedDualModeLLM:
         child._dedup_enabled = self._dedup_enabled
         child._fallback_active = self._fallback_active
         child._omit_temperature = self._omit_temperature
+        child._unsupported_thinking = self._unsupported_thinking.copy()
         return child
 
     def _can_fallback(self) -> bool:
@@ -326,7 +341,11 @@ class UnifiedDualModeLLM:
             payload["chat_template_kwargs"] = template_kwargs
         return payload
 
-    async def stream_fast_action(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
+    def stream_quick_action(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
+        """Only the opted-in Windows action loop may request the extra provider hint."""
+        return self.stream_fast_action(messages, quick=True)
+
+    async def stream_fast_action(self, messages: list[dict[str, Any]], *, quick: bool = False) -> AsyncIterator[str]:
         await self._ensure_dedup_probe()
         self.last_usage = {}
         self.last_ttft_ms = None
@@ -337,6 +356,17 @@ class UnifiedDualModeLLM:
         for attempt in range(3):
             wire_msgs, newly_sent = self._compress_images(messages, force_upload_keys=force_keys)
             payload = self.build_fast_action_payload(wire_msgs)
+            provider = (self.cfg.base_url, self.cfg.model)
+            # Some V4 relays accept template options but still spend seconds
+            # reasoning before a single click. Keep the verifier independent.
+            hint = (
+                quick and self.cfg.dialect.lower() == "deepseek"
+                and self.cfg.model.lower().split("/")[-1].startswith("deepseek-v4")
+                and "chat_template_kwargs" in payload
+                and provider not in self._unsupported_thinking
+            )
+            if hint:
+                payload["thinking"] = {"type": "disabled"}
             yielded_any = False
             try:
                 async with self._client.stream("POST", self._endpoint(), headers=self._headers(), json=payload) as resp:
@@ -355,6 +385,10 @@ class UnifiedDualModeLLM:
                         continue
                     if resp.status_code >= 400:
                         body = (await resp.aread()).decode("utf-8", errors="replace")[:300]
+                        if hint and attempt < 2 and _rejects_thinking_hint(resp.status_code, body):
+                            # Only an explicit pre-stream option rejection is safe to retry.
+                            self._unsupported_thinking.add(provider)
+                            continue
                         if "temperature" in payload and _is_temperature_rejection(resp.status_code, body):
                             self._omit_temperature = True
                             continue

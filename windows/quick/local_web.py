@@ -32,6 +32,11 @@ _RANK = "https://www.bilibili.com/v/popular/rank/all"
 _POPULAR = "https://www.bilibili.com/v/popular/all/"
 _BROWSERS = {"msedge.exe", "chrome.exe", "firefox.exe", "brave.exe", "vivaldi.exe"}
 _SITE = "|".join(map(re.escape, (*_SITES, *_ALIASES))) + r"|b\s+站"
+_SITE_LOOKUP = re.compile(
+    rf"(?:(?:请)?(?:帮我|给我)?(?:搜索一下|搜索|搜一下|搜|找一下|查找)\s*|"
+    rf"(?:please\s+)?(?:search(?:\s+for)?|find)\s+)(?P<site>{_SITE})(?:网站|网页版|官网)?",
+    re.IGNORECASE,
+)
 _SEP = r"[\s，,、]*(?:然后|接着|并且|并|再|后)?[\s，,、]*"
 _START = re.compile(
     rf"^(?:请)?(?:帮我|给我)?(?:"
@@ -57,7 +62,14 @@ def parse(text):
     """Never accept a URL, a shell expression, negation or a partial instruction."""
     if not text or len(text) > 180 or not text.isprintable() or _UNSUPPORTED.search(text):
         return None
-    match = _START.fullmatch(text.strip().rstrip("。！!"))
+    text = text.strip().rstrip("。！!")
+    # A standalone, known site name is a destination. Never drop a trailing
+    # query or a follow-up action, or guess a search provider for other text.
+    if target := _SITE_LOOKUP.fullmatch(text):
+        name = target["site"].replace(" ", "").casefold()
+        site = _ALIASES.get(name, name)
+        return Route(_SITES[site][0]) if site in _SITES else None
+    match = _START.fullmatch(text)
     if not match:
         return None
     alias = match["site"].replace(" ", "").casefold()

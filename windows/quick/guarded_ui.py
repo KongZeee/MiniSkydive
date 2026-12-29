@@ -18,10 +18,14 @@ else:
     import vision_uia
 
 
-_QUOTED = r'(?:「([^」]{1,96})」|“([^”]{1,96})”|"([^"]{1,96})")'
+_QUOTED = r'(?:「([^」]{1,96})」|“([^”]{1,96})”|"([^"]{1,96})"|『([^』]{1,96})』)'
 _WINDOW = re.compile(
     rf"^(?:请)?(?:帮我)?在\s*(?:{_QUOTED}|([\w .+#-]{{1,48}}?))\s*"
     r"(?:的?窗口(?:中|里)?|里面|里|中|上)\s*[,，]?\s*(?=先?(?:切换到|切到|选))"
+)
+_SWITCH_WINDOW = re.compile(
+    rf"^(?:请)?(?:帮我)?(?:先)?(?:切到|切换到|切回)\s*(?:{_QUOTED}|([\w .+#-]{{1,48}}?))\s*"
+    r"(?:的?窗口)?\s*(?:[,，]\s*(?:然后|接着|再)?|然后|接着|再)\s*(?=先?(?:切换到|切到|选))"
 )
 _SELECT = re.compile(
     rf"(?:切换到|切到|选中|选择|选)\s*(?:{_QUOTED}|([\w .+#-]{{1,48}}?))"
@@ -36,20 +40,31 @@ def parse(text):
     if not text or len(text) > 360 or not text.isprintable() or not suitable(text):
         return None
     text = text.strip().rstrip("。！!")
-    title = _WINDOW.match(text)
+    title = _WINDOW.match(text) or _SWITCH_WINDOW.match(text)
     if not title:
         return None
     name = next(s for s in title.groups() if s).strip()
-    if title[4] and _EXTRA.search(name):
+    if title.groups()[-1] and _EXTRA.search(name):
         return None
-    rest = text[title.end() :].removeprefix("先").lstrip()
+    labels = selections(text[title.end() :], explicit=title.re is _SWITCH_WINDOW)
+    return (name, labels) if name and labels else None
+
+
+def selections(rest, *, explicit=False):
+    """All remaining steps must be named selections, not guessed coordinates."""
+    if not rest or not rest.isprintable() or not suitable(rest):
+        return None
+    rest = rest.strip().rstrip("。！!").removeprefix("先").lstrip()
     labels = []
     while rest and len(labels) < 3:
         item = _SELECT.match(rest)
         if not item:
             return None
         label = next(s for s in item.groups() if s)
-        if item[4] and _EXTRA.search(label):
+        if item.groups()[-1] and (
+            _EXTRA.search(label)
+            or (explicit and not re.search(r"(?:选项卡|标签页?|列表项|树节点)$", item[0]))
+        ):
             return None
         if not label.strip() or label != label.strip() or len(label) > 48 or label in labels:
             return None
@@ -59,8 +74,8 @@ def parse(text):
             rest = _NEXT.sub("", rest, count=1)
             if not rest:
                 return None
-    if name and labels and not rest:
-        return name, tuple(labels)
+    if labels and not rest:
+        return tuple(labels)
     return None
 
 

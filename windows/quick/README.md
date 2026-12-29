@@ -69,7 +69,22 @@ Quick 优先按原名匹配，也能识别窗口标题的一部分、所在进�
 
 未匹配的指令和语音任务可能向配置的模型发送屏幕和指令。「加速文字任务和连续导航」默认开启。语音暂停时，适用的 Windows 文字请求使用较短的执行提示。第一条点击指令完整到达后即可执行，后面最多三项按用户点名的顺序重新查找并确认。焦点、进程或用户输入发生变化时停止连续选择。查找不到目标时重新观察屏幕，已执行但未能确认的动作不会自动重放。关闭开关可恢复原执行提示。复核仍使用原规划器。
 
-启用文字任务提速或直接使用 DeepSeek 官方接口时，常规文字任务通常只重发最近两轮图片。保留完整的本机会话记录，比较、回顾等任务可使用更早的画面。程序可在输出流结束前准备操作后的画面。若又收到动作或画面已经过期，则丢弃这张预备画面。若画面明显改变并趋于稳定，部分单独等待步骤可以提前结束。用户明确指定时长、画面不变或持续变化时，保留原有等待。
+#### 哪些步骤能先在本机执行
+
+| 输入示例 | 执行方式 |
+| --- | --- |
+| 搜索 B 站、查找 GitHub | 只写了支持的站名时，直接将官网交给默认浏览器。任务记录中的毫秒数不含网页加载。 |
+| 打开记事本，然后切到「笔记」标签，再选中「档案」标签 | 打开应用后用 Windows UI Automation 核对前台窗口和每一项选择。已经选中的标签会跳过。 |
+| 切到「研发看板」，然后选择「地图」标签 | 从现有窗口中查找，支持简称。最多连续选择三项。 |
+| 打开浏览器，然后看看有哪些标签页 | 本机打开目标的同时启动后端。确认第一步后，将完整要求、第一步已执行的提示和屏幕交给模型处理。 |
+
+提前打开要求启用本机应用、本机多步指令和文字任务提速。网页还需要启用网站直达。只处理有明确先后顺序的指令。若窗口或输入状态改变、无法核对网址或用户按停止，后续步骤不会自动执行。首步已执行时，即使第一次模型请求失败，也不会提供重放整条指令的按钮。
+
+#### 模型响应和画面检查
+
+符合条件的独立文字指令每次动作只发送一张当前画面、当前目标和本次操作记录。依赖前文的追问、历史对比、多帧动态画面和复核仍走原有上下文路径。本机保留会话记录。兼容的 DeepSeek V4 中转接口在动作阶段还会收到关闭推理的参数。若接口在输出前明确拒绝该参数，Quick 去掉它再试并记住这次拒绝，复核设置不变。
+
+程序可在输出流结束前准备操作后的画面。遇到新的纯白或近黑加载画面，会在本机额外观察最多约 0.95 秒。若上次点击位置和附近都没有变化，执行模型又要求点击同一点，Quick 会先重新观察并复核。明确要求的连点和定时等待仍保留。像素变化本身不能证明任务成功。
 
 ### 等待和重试
 
@@ -113,7 +128,11 @@ Website commands can open a supported site or pass a search term to that site. A
 
 Unmatched instructions and speech can send screen images and instructions to the configured model. **Speed up typed tasks and navigation** enables a shorter fast prompt on supported paused Windows sessions. A streamed click may be followed by up to three requested navigation labels. Quick resolves and verifies each item locally. Focus changes, new input or an uncertain selection stop the sequence. The original planner still verifies completion.
 
-Quick can prepare the post-action frame during the remaining stream. Another action or a stale frame invalidates it. With typed task acceleration enabled or on the public DeepSeek API, ordinary typed tasks send the last two visual turns while preserving local history and explicit comparisons. Quick can shorten a standalone model wait after a visible transition settles. Explicitly timed requests keep their original wait. The public DeepSeek API skips the initial proxy and vLLM metadata probes. Custom endpoints retain discovery.
+Standalone lookups such as **搜索 B 站** or **find GitHub** hand the homepage to the default browser. The local time excludes browser startup and page loading. With local workflows and typed acceleration enabled, an explicit opening step can run while the backend connects. Named tab or list selections can stay entirely local. For a longer goal, Quick verifies the foreground target before forwarding the full request and the initial action status. A changed target or missing confirmation stops the handoff. A failed request after a local opening cannot replay the whole task with one click.
+
+Eligible standalone action requests use the current screenshot, goal and action receipts from this task. Follow-ups, comparisons, live motion and verification retain their normal context. DeepSeek V4 relays receive a separate hint to disable reasoning for fast actions. Explicit pre-stream rejection of the hint enables a compatibility fallback. Verification keeps its original settings.
+
+Quick can prepare a post-action frame while the stream finishes. It checks a newly blank page locally for up to about 0.95 seconds and rechecks an unchanged click target before repeating an input. Explicit repeats and timed waits are preserved. The public DeepSeek API skips the initial proxy and vLLM metadata probes. Custom endpoints retain discovery.
 
 ### Waiting and retrying
 

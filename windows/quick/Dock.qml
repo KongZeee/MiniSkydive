@@ -13,6 +13,7 @@ Window {
     property bool clearMaterial: false
     property bool demo: false
     property bool pending: false
+    property bool opening: false
     property bool taskBusy: false
     property bool busy: pending || taskBusy
     property bool live: false
@@ -34,6 +35,7 @@ Window {
         }
     }
     function phaseText() {
+        if (opening) return t("正在本机打开目标…","Opening on this PC…")
         if (pending) return t("正在启动本地服务…","Starting local service…")
         if (phase==="Local") return t("正在切换应用…","Switching apps…")
         if (phase==="LocalWeb") return t("正在打开网页…","Opening the page…")
@@ -112,6 +114,7 @@ Window {
             case "reset_model":dock.online=false;dock.taskBusy=false;dock.phase="";reply.hide();break
             case "started":dock.taskBusy=true;dock.phase="";reply.hide();break
             case "pending":dock.pending=v;if(v)reply.hide();break
+            case "opening":dock.opening=v;break
             case "restore":if(v && !entry.text.length)entry.text=v;break
             case "task":
                 if (!dock.recent.length || dock.recent[0].id!==v.id) break
@@ -151,7 +154,7 @@ Window {
                 break
             case "cursor":if(dock.cfg.virtual_cursor)marks.moveAt(v[0],v[1],v[2]);break
             case "ripple":if(dock.cfg.virtual_cursor)marks.pulse(v[0],v[1]);break
-            case "stop":dock.pending=dock.taskBusy=dock.hearing=false;dock.phase="";marks.clearAll();annotations.clearAll();reply.hide();break
+            case "stop":dock.opening=dock.pending=dock.taskBusy=dock.hearing=false;dock.phase="";marks.clearAll();annotations.clearAll();reply.hide();break
             case "clear":marks.clearAll();annotations.clearAll();reply.hide();break
             }
         }

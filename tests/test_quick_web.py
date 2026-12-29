@@ -13,11 +13,90 @@ import pytest
 if str(Path(__file__).resolve().parents[1]) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from windows.quick import local_apps
+from windows.quick import local_apps, local_start
 from windows.quick import local_web as web
 
 PICK = "打开浏览器，搜索b站，然后找个好看的视频"
 LINK = "https://www.bilibili.com/video/BV1234567890/"
+
+
+@pytest.mark.parametrize("text,kind", [
+    ("打开B站，然后找两个好看的视频收藏", "site"),
+    ("打开 GitHub，看看今天有什么热门项目", "site"),
+    ("打开记事本然后查看字体大小", "app"),
+    ("请先打开微信，看看最近有什么新消息", "app"),
+    ("切换到浏览器再寻找昨天的比赛", "app"),
+    ("Open calculator and then tell me the biggest button", "app"),
+])
+def test_clear_first_destination(text, kind):
+    result = local_start.parse(text, websites=True)
+    assert result and ("app" if result.command else "site") == kind
+    assert bool(local_start.parse(text, websites=False)) == (kind == "app")
+
+
+@pytest.mark.parametrize("text", [
+    "先看情况，打开B站，然后搜动画", "不要打开B站，然后找比赛", "打开微信，然后发送消息",
+    "打开微信，看看是否需要登录", "打开 Edge 然后如果卡就换一个", "打开B站，然后",
+    "打开B站，还是打开知乎", "打开B站，然后找视频吗？", "打开浏览器，然后不要操作",
+    "打开B站搜索电影，然后看第一条", "打开 https://invalid.test，然后点击第一个",
+    "打开计算器，5秒后查看结果", "打开B站，点一下然后确认付款", "打开浏览器，然后打开B站之前要先问我",
+    "打开微信，查找后删除记录", "open edge and then check if it is installed",
+    "打开记事本，运行程序", "打开B站\n再搜索动漫",
+])
+def test_no_local_start_on_compound_ambiguity(text):
+    assert local_start.parse(text, websites=True) is None
+
+
+def test_first_site_must_match_exact_document():
+    expected = "https://www.bilibili.com/"
+    assert local_start.same_homepage(expected + "?param=test", expected)
+    for value in (
+        expected + "login", "https://www.bilibili.com.invalid/", "https://www.bilibili.com@invalid/",
+        "https://invalid@www.bilibili.com/", "https://[", "http://www.bilibili.com/",
+    ):
+        assert not local_start.same_homepage(value, expected)
+
+
+def test_open_then_select_requires_named_controls():
+    typed = "打开记事本，然后切到『笔记』标签，再切到『档案』标签"
+    job = local_start.parse(typed, websites=False)
+    assert job.labels == ("笔记", "档案")
+    assert local_start.parse("打开浏览器，然后选两个好看的视频收藏", websites=True).labels is None
+    assert local_start.parse("打开计算器，然后选中设置选项卡", websites=False).labels == ("设置",)
+    assert local_start.parse("打开浏览器，然后切换到记事本", websites=True).labels is None
+    assert local_start.guarded_ui.parse("切到「看板」，然后选择『地图』标签，再选择天气列表项") == (
+        "看板", ("地图", "天气"),
+    )
+    assert local_start.guarded_ui.parse("切换到看板，然后选择两个合适的文档") is None
+    assert local_start.guarded_ui.parse("切换到看板，然后选择「首页」再点一下提交") is None
+
+
+def test_opening_is_bound_to_same_window_and_input(monkeypatch):
+    current = [(12, 24, 77)]
+    desktop = SimpleNamespace(state=lambda: current[0])
+    monkeypatch.setattr(local_start.guarded_ui, "Desktop", lambda: desktop)
+    monkeypatch.setattr(local_apps, "Windows", lambda: SimpleNamespace(matches=lambda h, a: h == 12))
+    run = Mock(return_value="done")
+    monkeypatch.setattr(local_apps, "run", run)
+    job = local_start.parse("打开微信，然后看看新消息", websites=False)
+    assert job.run() and job.current()
+    for state in ((12, 25, 77), (13, 24, 77), (12, 24, 78), None):
+        current[0] = state
+        assert not job.current()
+    current[0] = (12, 24, 77)
+    job.expiry = 0
+    assert not job.current()
+    job.cancel.set()
+    assert not job.run()
+    run.assert_called_once()
+
+
+@pytest.mark.parametrize("result", ["unconfirmed", "not_running", "missing", "stopped"])
+def test_no_handoff_after_failed_launch(monkeypatch, result):
+    monkeypatch.setattr(local_start.guarded_ui, "Desktop", lambda: None)
+    monkeypatch.setattr(local_apps, "run", lambda *_: result)
+    job = local_start.parse("打开浏览器，然后看看有哪些标签页", websites=True)
+    assert not job.run() and not job.current()
 
 
 @pytest.mark.parametrize("text", [PICK, "打开 B 站，找个好看的视频", "打开哔哩哔哩，随便挑一个热门视频！"])
@@ -29,6 +108,12 @@ def test_whole_chart_request(text):
     ("text", "target"),
     [
         ("打开b站", "https://www.bilibili.com/"),
+        ("搜索b站", "https://www.bilibili.com/"),
+        ("请帮我搜索一下 B 站官网！", "https://www.bilibili.com/"),
+        ("搜一下哔哩哔哩", "https://www.bilibili.com/"),
+        ("查找 GitHub", "https://github.com/"),
+        ("search for bing", "https://www.bing.com/"),
+        ("搜知乎", "https://www.zhihu.com/"),
         ("打开 b 站排行榜", "https://www.bilibili.com/v/popular/rank/all"),
         ("在B站搜索「C++」", "https://search.bilibili.com/all?keyword=C%2B%2B"),
         ("打开浏览器，打开 GitHub", "https://github.com/"),
@@ -45,6 +130,11 @@ def test_exact_web_destinations(text, target):
     [
         "",
         "在B站",
+        "搜索b站然后收藏",
+        "搜一下 B 站舞蹈",
+        "不要搜索知乎",
+        "搜索b站是什么",
+        "search for github issues",
         "打开B站，登录",
         "不要打开B站",
         "在B站搜「」",

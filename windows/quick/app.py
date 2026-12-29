@@ -42,6 +42,7 @@ from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 import guarded_ui
 import local_apps
+import local_start
 import local_tasks
 import local_web
 import model_catalog
@@ -63,6 +64,7 @@ class Bridge(QObject):
         self.live = False
         self.client = None
         self.pending = None
+        self.opening = None
         self.request_started = None
         self.local_job = None
         self.recent_window = None
@@ -122,6 +124,9 @@ class Bridge(QObject):
         elif kind == "stop":
             self.discard_choices()
             self.recent_window = None
+            if self.opening:
+                self.opening.cancel.set()
+                self.opening = None
             self.pending = None
             self.request_started = None
             if self.local_job:
@@ -246,7 +251,9 @@ class Bridge(QObject):
             output = ""
             recent = None
             try:
-                if selections:
+                if isinstance(selections, local_start.Opening):
+                    result, output = selections.select(dock, cancel, progress, zh)
+                elif selections:
                     result, output = guarded_ui.run(selections, dock, cancel, progress, zh)
                 elif route:
                     result, output = local_web.run(route, cancel, progress, zh)
@@ -312,6 +319,7 @@ class Bridge(QObject):
             return False
         self.discard_choices()
         recent, self.recent_window = self.recent_window, None
+        opening = None
         if (
             kind == "text"
             and not self.hidden and not self.live
@@ -330,6 +338,14 @@ class Bridge(QObject):
                 return self.open_local(text, selections=items)
             if self.config.get("local_workflows") is True and (plan := local_tasks.parse(text)):
                 return self.open_local(text, plan=plan)
+            if (
+                self.config.get("local_workflows") is True
+                and self.config.get("guarded_navigation") is True
+                and self.request_started is None
+            ):
+                opening = local_start.parse(text, websites=self.config.get("local_web_commands") is True)
+                if opening and opening.labels:
+                    return self.open_local(text, selections=opening)
         if not self.config.get("model") or self.config["model"] == "your-vision-model":
             self.action("settings")
             self.changed.emit(
@@ -338,6 +354,8 @@ class Bridge(QObject):
             return False
         if not self.client:
             self.client = transport.Client(self.incoming)
+        if opening:
+            return self.start_opening(text, opening)
         if not self.session or self.client.out_queue is None:
             self.pending = (kind, text)
             if kind == "text":
@@ -363,7 +381,66 @@ class Bridge(QObject):
         )
         return False
 
+    def start_opening(self, text, opening):
+        self.request_started = time.monotonic()
+        self.consume_retry()
+        self.client.tts_player.stop()
+        self.pending = ("text", text)
+        self.opening = opening
+        self.changed.emit("pending", True)
+        self.changed.emit("opening", True)
+
+        def execute():
+            try:
+                ready = opening.run()
+            except Exception as exc:
+                log.warning("First destination: %s", type(exc).__name__)
+                ready = False
+            if not opening.cancel.is_set() and not self.closed:
+                self.incoming.emit("opening_result", (opening, ready))
+
+        threading.Thread(target=execute, name="Quick first destination", daemon=True).start()
+        if not self.session or self.client.out_queue is None:
+            self.client.start()
+        return True
+
+    def end_opening(self, sent):
+        opening, self.opening = self.opening, None
+        request, self.pending = self.pending, None
+        opening.cancel.set()
+        self.changed.emit("opening", False)
+        if sent:
+            self.changed.emit("started", request[1])
+            self.changed.emit("pending", False)
+            return
+        self.changed.emit("pending", False)
+        self.request_started = None
+        note = (
+            "未确认首步目标或连接，已停止。请检查窗口，后续操作未执行。"
+            if self.config["zh"] else "Could not confirm the first target or connection. No further actions ran."
+        )
+        self.process("task", dict(rowkey=f"local/{time.perf_counter_ns()}", title=request[1], state="partial", note=note))
+        self.process("say", note)
+
     def retry_pending(self):
+        if self.opening:
+            if not self.opening.anchor or not self.session or not self.client or self.client.out_queue is None:
+                return
+            allowed = (
+                not self.live and not self.hidden and not self.client.live_on
+                and self.config.get("device_target") == "windows" and self.config.get("guarded_navigation")
+                and self.config.get("local_app_commands") and self.config.get("local_workflows")
+                and (not self.opening.route or self.config.get("local_web_commands"))
+            )
+            data = {"text": self.pending[1], "local_opened": "site" if self.opening.route else "app"}
+            try:
+                sent = allowed and self.opening.current() and self.client._post_net(
+                    "json", {"type": "input.text.append", "data": data}
+                )
+            except OSError:
+                sent = False
+            self.end_opening(sent)
+            return
         if self.pending and self.session and self.client and self.client.out_queue is not None:
             kind, text = self.pending
             self.pending = None
@@ -383,6 +460,15 @@ class Bridge(QObject):
             return
         if kind == "local_result":
             self.local_result(*data)
+            return
+        if kind == "opening_result":
+            opening, ready = data
+            if opening is self.opening:
+                self.changed.emit("opening", False)
+                if ready:
+                    self.retry_pending()
+                else:
+                    self.end_opening(False)
             return
         if kind == "toggle_ui":
             self.action("toggle")
@@ -406,6 +492,8 @@ class Bridge(QObject):
         elif kind == "status":
             name = data[0] if isinstance(data, list) else data
             if name in ("Offline", "Reconnecting"):
+                if self.opening:
+                    self.end_opening(False)
                 self.request_started = None
                 self.session = False
                 self.live = False
@@ -590,6 +678,8 @@ class Bridge(QObject):
             return
         self.closed = True
         self.pending_choices = None
+        if self.opening:
+            self.opening.cancel.set()
         if self.local_job:
             self.local_job[1].set()
         if self.tray:

@@ -1134,7 +1134,7 @@ class SkydiveAppSession:
         except Exception:
             pass
 
-    async def _start_task(self, text: str, *, source: str) -> None:
+    async def _start_task(self, text: str, *, source: str, local_opened: str = "") -> None:
         goal = text.strip()
         if not goal:
             return
@@ -1192,7 +1192,10 @@ class SkydiveAppSession:
         self._tasks[tid] = rec
         await self.emit("task.updated", **rec)
         await self.set_label("Working", detail="Action")
-        await self.runtime.submit_text(goal, source=source, wait=False)
+        if local_opened:
+            await self.runtime.submit_text(goal, source=source, wait=False, local_opened=local_opened)
+        else:
+            await self.runtime.submit_text(goal, source=source, wait=False)
 
     def _cancel_partial_asr(self) -> None:
         t = self._partial_asr_task
@@ -1598,7 +1601,14 @@ class SkydiveAppSession:
                 self.runtime.guarded_navigation = (
                     "guarded_navigation" in self.client_capabilities and d.get("guarded_navigation") is True
                 )
-                await self._start_task(text, source="text")
+                opened = d.get("local_opened")
+                if (
+                    self.runtime.guarded_navigation and opened in ("app", "site")
+                    and self.runtime.track_action_wait and self._resolved_target() == "windows"
+                ):
+                    await self._start_task(text, source="text", local_opened=opened)
+                else:
+                    await self._start_task(text, source="text")
             return
 
         if etype == "input.audio.end":
