@@ -156,6 +156,24 @@ class Bridge(QObject):
     def submit(self, text):
         return bool(text.strip()) and self.request("text", text.strip())
 
+    @Slot(result=float)
+    def clockSeconds(self):
+        return time.monotonic()
+
+    @Slot(str, result=bool)
+    def retry(self, task_id):
+        if self.closed or self.hidden or self.pending or not self.tasks:
+            return False
+        row = self.tasks[0]
+        if row["id"] != task_id or not row.get("retryable") or not row["title"].strip():
+            return False
+        return self.request("text", row["title"])
+
+    def consume_retry(self):
+        if self.tasks and self.tasks[0].get("retryable"):
+            self.tasks[0]["retryable"] = False
+            self.changed.emit("history", self.tasks)
+
     def request(self, kind, text):
         if TEST:
             self.changed.emit("say", "预览模式 · 已停用桌面操作")
@@ -172,6 +190,8 @@ class Bridge(QObject):
             self.client = transport.Client(self.incoming)
         if not self.session or self.client.out_queue is None:
             self.pending = (kind, text)
+            if kind == "text":
+                self.consume_retry()
             self.changed.emit("pending", True)
             self.client.start()
             return True
@@ -182,6 +202,7 @@ class Bridge(QObject):
         else:
             self.client.tts_player.stop()
             if self.client._post_net("json", {"type": "input.text.append", "data": {"text": text}}):
+                self.consume_retry()
                 self.changed.emit("started", text)
                 return True
         self.changed.emit(
@@ -238,11 +259,16 @@ class Bridge(QObject):
             key = data.get("rowkey") or str(time.perf_counter())
             row = next((t for t in self.tasks if t["id"] == key), None)
             if not row:
+                self.consume_retry()
                 row = dict(id=key, title="", time=time.strftime("%H:%M"), notes=[], state="active")
                 self.tasks.insert(0, row)
                 del self.tasks[40:]
             row["title"] = str(data.get("title") or data.get("goal") or row["title"])
             row["state"] = str(data.get("state") or row["state"])
+            if data.get("outcome") == "error":
+                row["state"] = "timeout" if data.get("failure") == "timeout" else "failed"
+                row["waitSeconds"] = round(data["wait_s"]) if "wait_s" in data else -1
+                row["retryable"] = data.get("retryable") is True and not self.hidden and row is self.tasks[0]
             notes = data.get("notes", [])
             if notes:
                 row["notes"] = [str(n) for n in notes]
@@ -494,7 +520,10 @@ def main():
     dock.setPosition(r.center().x() - dock.width() // 2, r.bottom() - dock.height() - 24)
     if not TEST:
         offset_for_original(dock)
-    dock.show()
+    if "--start-hidden" in sys.argv and not TEST and QSystemTrayIcon.isSystemTrayAvailable():
+        bridge.hidden = True
+    else:
+        dock.show()
 
     def activate():
         while server.hasPendingConnections():

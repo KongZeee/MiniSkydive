@@ -2097,7 +2097,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                             "modes": ["drive", "dry-run"],
                             "drive_consent": True,
                             "live": bool(self.live_on),
-                            "capabilities": ["fresh_frame", "virtual_cursor", "tts"],
+                            "capabilities": ["fresh_frame", "virtual_cursor", "tts", *getattr(self, "extra_capabilities", ())],
                             "displays": [{
                                 "id": 1,
                                 "width_pt": self.screen_w,

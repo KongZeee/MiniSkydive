@@ -1008,6 +1008,8 @@ class SkydiveAppSession:
                     self._tasks[tid] = rec
                     await self.emit("task.updated", **rec)
                 await self.set_label("Working", detail="Action")
+            elif ev.type == "action.wait":
+                await self.set_label("Working", detail="Waiting" if ev.data["waiting"] else "Action")
             elif ev.type == "action.emit":
                 verb = str(ev.data.get("verb") or "").lower()
                 print(f"[FAST step={ev.data.get('step')}] {ev.data.get('raw')}", flush=True)
@@ -1089,7 +1091,14 @@ class SkydiveAppSession:
                 stage = str(ev.data.get("stage", "runtime"))
                 msg = str(ev.data.get("message") or "Unknown error")[:200]
                 print(f"[ERROR] {stage}: {msg}", flush=True)
-                await self.emit("error", code=stage, message=msg)
+                rec = self._tasks.get(self._active_task_id)
+                if ev.data.get("failure") and rec and rec.get("state") == "active":
+                    # Deliver a single terminal update tied to this task, not a second, unscoped toast.
+                    for key in ("failure", "wait_s", "retryable"):
+                        if key in ev.data:
+                            rec[key] = ev.data[key]
+                else:
+                    await self.emit("error", code=stage, message=msg)
                 if ev.data.get("goal") is not None or self.runtime.is_idle:
                     await self._close_active_tasks("stopped", outcome="error", reason=f"{stage}:{msg[:80]}")
                     await self.set_label("Listening" if self.live_on else "Idle")
@@ -1412,6 +1421,10 @@ class SkydiveAppSession:
             caps = d.get("capabilities")
             if isinstance(caps, list):
                 self.client_capabilities = {str(c) for c in caps if isinstance(c, str)}
+            self.runtime.track_action_wait = "action_wait" in self.client_capabilities
+            self.runtime.reflector.response_timeout_s = (
+                self.runtime.cfg.llm.timeout_s if self.runtime.track_action_wait else None
+            )
             if isinstance(d.get("live"), bool):
                 self.live_on = d["live"]
                 if not self.live_on:

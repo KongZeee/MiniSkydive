@@ -13,6 +13,7 @@ import math
 import time
 from typing import Any, Awaitable, Callable
 
+import httpx
 from PIL import Image, ImageDraw
 
 from ..actions.bash_tool import parse_bash_directive, run_safe_bash
@@ -63,6 +64,7 @@ class SkyDiveRuntime:
         fresh_frame_provider: Callable[[int], ScreenFrame | Awaitable[ScreenFrame] | None] | None = None,
     ):
         self.cfg = cfg or AppConfig()
+        self.track_action_wait = False  # Opt in per session, never on the shared HTTP client.
         if history is not None:
             self.history: HistoryStore = history
         elif self.cfg.context.persistent_desktop_memory:
@@ -1007,6 +1009,8 @@ class SkyDiveRuntime:
         post_think_frames: list[ScreenFrame] = []
         final_status = "max_steps"
         acted_any = (not proactive_watch) and (not early_partial)
+        track_wait = self.track_action_wait and not proactive_watch and not early_partial
+        waiting_since: float | None = None
 
         def _detect_cycle(sigs: list[str]) -> int:
             """Return cycle length (1, 2, or 3) if recent actions are repeating/oscillating, else 0."""
@@ -1304,27 +1308,40 @@ class SkyDiveRuntime:
                         raw_chunks.append(instant_clear.raw)
                         cmd_queue.put_nowait(instant_clear)
                     else:
-                        async for delta in self.llm.stream_fast_action(action_messages):
-                            if self._cancel_event.is_set():
-                                break
-                            raw_chunks.append(delta)
-                            for cmd in parser.feed(delta):
-                                cmd_queue.put_nowait(cmd)
+                        if track_wait:
+                            await self._emit("action.wait", step=step, waiting=True)
+                            waiting_since = time.monotonic()
+                        # SSE comments reset the socket read timeout but are not model output.
+                        # Disarm the deadline before dispatching the first command.
+                        async with asyncio.timeout(self.cfg.llm.timeout_s if track_wait else None) as deadline:
+                            async for delta in self.llm.stream_fast_action(action_messages):
+                                if self._cancel_event.is_set():
+                                    break
+                                if waiting_since is not None and delta:
+                                    deadline.reschedule(None)
+                                    waiting_since = None
+                                    await self._emit("action.wait", step=step, waiting=False)
+                                raw_chunks.append(delta)
+                                for cmd in parser.feed(delta):
+                                    cmd_queue.put_nowait(cmd)
+                        if waiting_since is not None and not self._cancel_event.is_set():
+                            raise RuntimeError("Model returned no action content")
                         if not self._cancel_event.is_set():
                             for cmd in parser.flush():
                                 cmd_queue.put_nowait(cmd)
                     cmd_queue.put_nowait(None)
                     await worker
-                except BaseException:
+                except BaseException as exc:
                     worker.cancel()
                     await asyncio.gather(worker, return_exceptions=True)
                     # Lossless interrupt commit: record already-executed lines so KV cache & action state stay intact!
                     executed_lines = [r.command.raw for r in step_results if r.command.verb != "noop"]
-                    partial_reply = (
-                        "\n".join(executed_lines) + "\n# interrupted by user"
-                        if executed_lines
-                        else "# interrupted by user before any action executed"
-                    )
+                    cause = "interrupted by user"
+                    if track_wait and isinstance(exc, Exception):
+                        cause = "action failed (" + type(exc).__name__ + ")"
+                    partial_reply = "\n".join([*executed_lines, "# " + cause])
+                    if not executed_lines:
+                        partial_reply += " before any action executed"
                     self.history.log_actions(step, partial_reply, step_results, ttft_ms=self.llm.last_ttft_ms)
                     if not ephemeral_probe or executed_lines:
                         if ephemeral_probe:
@@ -1857,7 +1874,14 @@ class SkyDiveRuntime:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            await self._emit("error", message=str(exc), goal=goal, step=step)
+            details: dict[str, Any] = {}
+            if track_wait:
+                details["failure"] = "timeout" if isinstance(exc, (TimeoutError, httpx.TimeoutException)) else "error"
+                # After even one partial command, replaying the goal may repeat desktop input.
+                details["retryable"] = source == "text" and step == 1 and waiting_since is not None
+                if waiting_since is not None:
+                    details["wait_s"] = round(time.monotonic() - waiting_since, 2)
+            await self._emit("error", message=str(exc) or type(exc).__name__, goal=goal, step=step, **details)
             if acted_any:
                 await self._emit("task.completed", status="error", goal=goal, total_steps=step)
             return {

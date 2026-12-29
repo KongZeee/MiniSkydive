@@ -1,6 +1,7 @@
 """Post-action low-thinking JSON reflector sharing 100% of the append-only 32K KV-cache prefix."""
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from dataclasses import dataclass
@@ -71,6 +72,7 @@ class ReflectionReport:
 class PostActionReflector:
     def __init__(self, llm: DualModeLLM):
         self.llm = llm
+        self.response_timeout_s: float | None = None
 
     async def evaluate(
         self,
@@ -260,14 +262,16 @@ class PostActionReflector:
         )
         messages = memory.messages()
         try:
-            res: LLMCallResult = await self.llm.reflect_low_thinking(messages)
-        except BaseException:
+            # A non-streaming provider can also keep the socket alive with blank lines.
+            async with asyncio.timeout(self.response_timeout_s):
+                res: LLMCallResult = await self.llm.reflect_low_thinking(messages)
+        except BaseException as exc:
             # Preserve strict alternation, JSON protocol consistency, and 100% KV-cache prefix alignment on cancel
             interrupted_json = json.dumps(
                 {
                     "task_completed": False,
                     "should_continue": False,
-                    "next_action_plan": "interrupted by user",
+                    "next_action_plan": "reflection failed" if isinstance(exc, Exception) else "interrupted by user",
                 }
             )
             memory.append_assistant(interrupted_json, tag=f"{tag_prefix}_interrupted")

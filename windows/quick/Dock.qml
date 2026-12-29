@@ -19,6 +19,27 @@ Window {
     property bool hearing: false
     property bool online: false
     property string phase: ""
+    property real phaseStart: 0
+    property int elapsed: 0
+    function resetClock() {
+        phaseStart=bridge.clockSeconds()
+        elapsed=0
+    }
+    onBusyChanged:resetClock()
+    onPhaseChanged:resetClock()
+    Timer {
+        interval:250; running:dock.busy && dock.visible; repeat:true
+        onTriggered:dock.elapsed=Math.floor(bridge.clockSeconds()-dock.phaseStart)
+    }
+    function phaseText() {
+        if (pending) return t("正在启动本地服务…","Starting local service…")
+        if (phase==="Waiting") return elapsed>=10 ? t("模型响应较慢…","Still waiting…") :
+                                                   t("等待模型回复…","Waiting for model…")
+        if (phase==="Planning") return t("正在规划…","Planning…")
+        if (phase==="Tool") return t("正在使用工具…","Using a tool…")
+        if (phase==="Search") return t("正在检索…","Searching…")
+        return t("正在执行任务…","Working…")
+    }
     property string lastText: ""
     property var cfg: bridge.initial()
     property bool systemLight:bridge.systemLight()
@@ -80,9 +101,15 @@ Window {
             case "history":dock.recent=v;break
             case "session_started":dock.online=true;break
             case "started":dock.taskBusy=true;dock.phase="";reply.hide();break
-            case "pending":dock.pending=v;break
+            case "pending":dock.pending=v;if(v)reply.hide();break
             case "restore":if(v && !entry.text.length)entry.text=v;break
-            case "task":dock.taskBusy=v.state==="active";break
+            case "task":
+                if (!dock.recent.length || dock.recent[0].id!==v.id) break
+                dock.taskBusy=v.state==="active"
+                if (!dock.taskBusy) dock.phase=""
+                if (dock.taskBusy) reply.hide()
+                if (dock.visible && (v.state==="timeout" || v.state==="failed")) reply.showFailure(v)
+                break
             case "panel":dock.openTab(v);break
             case "ink":
                 if(v.shape==="caption")dock.note(v.params.text)
@@ -248,14 +275,16 @@ Window {
                 MouseArea {anchors.fill:parent;cursorShape:Qt.IBeamCursor;onClicked:entry.forceActiveFocus()}
             }
             Text {
-                visible:!prompt.visible && !entry.displayText.length && !entry.preeditText.length && (!dock.glass || !entry.activeFocus)
+                objectName:"phaseLabel"
+                visible:!prompt.visible && !entry.displayText.length && !entry.preeditText.length &&
+                        (dock.busy || !dock.glass || !entry.activeFocus)
                 anchors.fill:parent;verticalAlignment:Text.AlignVCenter
+                anchors.leftMargin:dock.busy && entry.activeFocus ? 4 : 0
                 layer.enabled:dock.clearMaterial && visible
                 layer.effect:InkShadow {}
                 font:entry.font;color:dock.busy||dock.live?dock.accent:dock.sub
                 elide:Text.ElideRight;textFormat:Text.PlainText
-                text:dock.pending?dock.t("正在启动本地服务…","Starting local service…"):
-                     dock.busy?(dock.phase || dock.t("正在执行任务…","Working…")):
+                text:dock.busy?dock.phaseText():
                      dock.glass?(dock.live ? dock.t("向 MiniSkydive 提问，或直接说话…","Ask MiniSkydive, or just speak…"):
                         dock.t("语音已暂停，仍可输入指令…","Voice paused. Type a request…")):
                      dock.hearing?dock.t("正在听…","Listening…"):
@@ -281,6 +310,20 @@ Window {
                     }
                     XAnimator on x { from:-100; to:375;duration:1250;loops:Animation.Infinite;running:dock.busy && dock.visible }
                 }
+            }
+        }
+        Rectangle {
+            objectName:"waitBadge"
+            visible:dock.busy
+            Layout.preferredWidth:58; Layout.preferredHeight:26; Layout.rightMargin:6
+            radius:13; color:dock.light?"#160054bb":"#3f0b2335"
+            Text {
+                objectName:"elapsedTime"
+                anchors.centerIn:parent; font.family:"Consolas";font.pixelSize:14;font.bold:true
+                color:dock.elapsed>=10 && dock.phase==="Waiting" ? (dock.light?"#904100":"#ffdf91") : dock.fg
+                text:String(Math.floor(dock.elapsed/60)).padStart(2,"0")+":"+String(dock.elapsed%60).padStart(2,"0")
+                layer.enabled:dock.clearMaterial && visible
+                layer.effect:InkShadow {}
             }
         }
         Tool {
@@ -311,15 +354,26 @@ Window {
     Window {
         id:reply; objectName:"reply"; title:"MiniSkydive"
         property bool clearMaterial:false
+        property string retryId:""
         flags:Qt.Tool|Qt.FramelessWindowHint|Qt.WindowStaysOnTopHint|Qt.NoDropShadowWindowHint|Qt.WindowDoesNotAcceptFocus
         transientParent:null
         color:"transparent";width:Math.min(dock.cfg.route_replies_to_captions ? 550:440,dock.width)
         height:Math.min(202,Math.max(58,replyTxt.contentHeight+34))
-        function showMessage(txt){
+        function showFailure(row) {
+            var timed=row.state==="timeout"
+            var title=timed ? dock.t("模型响应超时","Model response timed out") : dock.t("任务失败","Task failed")
+            if (row.waitSeconds>=0) title+=dock.t(" · 已等待 "+row.waitSeconds+" 秒"," · Waited "+row.waitSeconds+" s")
+            var detail=row.retryable ? dock.t("尚未执行桌面操作。","No desktop actions were run.") :
+                                       dock.t("请先检查桌面，避免重复操作。","Check the desktop before resubmitting.")
+            showMessage(title+"\n"+detail,row.retryable ? row.id : "",true)
+        }
+        function showMessage(txt,taskId,persistent){
+            expire.stop()
+            retryId=taskId || ""
             replyTxt.text=txt
             bridge.place("reply")
             if(!visible){show();fade.restart()}
-            expire.restart()
+            if(!persistent)expire.restart()
         }
         onHeightChanged:if(visible)bridge.place("reply")
         Timer {id:expire; interval:Math.min(30000,7500+replyTxt.text.length*55);onTriggered:if(!replyHover.hovered)reply.hide();else restart()}
@@ -331,15 +385,23 @@ Window {
             layer.effect:InkShadow {}
             NumberAnimation on opacity {id:fade;from:.08;to:1;duration:150;running:false}
             Flickable {
-                x:18;y:14;width:parent.width-100;height:parent.height-28
+                x:18;y:14;width:Math.max(1,replyActions.x-x-8);height:parent.height-28
                 contentHeight:replyTxt.contentHeight;clip:true
                 boundsBehavior:Flickable.StopAtBounds
                 ScrollBar.vertical: ScrollBar{}
-                Text {id:replyTxt; width:parent.width; font.family:dock.family; font.pixelSize:15;color:dock.fg
+                Text {id:replyTxt; objectName:"replyText"; width:parent.width; font.family:dock.family; font.pixelSize:15;color:dock.fg
                     textFormat:Text.PlainText;wrapMode:Text.Wrap;lineHeight:1.22; onTextChanged:parent.parent.contentY=0}
             }
-            Row {anchors.right:parent.right;anchors.top:parent.top;anchors.margins:10
-                Tool {glyph:"copy";ink:dock.sub;size:16;tip:dock.t("复制","Copy");onClicked:bridge.clipboard(replyTxt.text)}
+            Row {
+                id:replyActions
+                anchors.right:parent.right;anchors.top:parent.top;anchors.rightMargin:10
+                anchors.topMargin:reply.retryId ? (parent.height-height)/2 : 10
+                RetryButton {
+                    objectName:"retryButton"; ui:dock
+                    visible:!!reply.retryId; enabled:!dock.busy
+                    onClicked:if(bridge.retry(reply.retryId))reply.hide()
+                }
+                Tool {visible:!reply.retryId;glyph:"copy";ink:dock.sub;size:16;tip:dock.t("复制","Copy");onClicked:bridge.clipboard(replyTxt.text)}
                 Tool {glyph:"close";ink:dock.sub;size:16;tip:dock.t("关闭","Close");onClicked:reply.hide()}
             }
         }

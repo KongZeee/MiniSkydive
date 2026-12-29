@@ -123,6 +123,8 @@ class Client(ms.MiniSkydiveWindowsClient):
     No Tk window / Tk timer is constructed. Connect only on a user request.
     """
 
+    extra_capabilities = ("action_wait",)
+
     def __init__(self, signal):
         self.ui_queue = EventQueue(signal)
         self.out_queue = None

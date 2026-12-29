@@ -22,14 +22,29 @@
 | 退出 | 悬浮条的 ×、托盘菜单的「退出」或悬浮条聚焦时按 Ctrl+Q |
 | 打开设置 | 调节滑杆图标或 Ctrl+, |
 | 停止任务 | Esc 或红色停止按钮 |
+| 重试 | 超时提示或「任务记录」里的「重试」按钮 |
+
+### 等待和重试
+
+悬浮条显示当前阶段和已用时间。等待模型 10 秒后，计时会变色。每一步等待首个正文片段的上限取自 `config.toml` 的 `[llm].timeout_s`，默认 60 秒。保活消息不会重置计时。开始收到正文后解除首字时限。每次规划请求也有独立的等待上限，多步任务可以持续更久。
+
+如果最近一次文字任务在第一步收到正文前失败，可以点「重试」重新发送原指令。程序不会自动重试。点击后会读取当前屏幕，保留输入框中的草稿。手动停止、已收到部分输出或已开始操作的任务不提供直接重试。请先核对桌面，再决定是否重新提交。
+
+需要在更新后保持隐藏时，可用 `app.py --start-hidden` 启动到托盘。单击托盘图标即可恢复。
 
 ## Running from source
 
-Use the PowerShell commands above from the checkout root. The first command prepares the original Windows environment. The second installs PySide6 in an isolated directory. The last opens the Qt Quick bar. The classic launcher and backend remain unchanged.
+Use the PowerShell commands above from the checkout root. The first command prepares the original Windows environment. The second installs PySide6 in an isolated directory. The last opens the Qt Quick bar. Use `--start-hidden` to launch in the tray.
 
 The microphone starts paused. Select a vision model and endpoint in Settings before submitting requests. A cloud provider can receive screen images and instructions. Both clients use the same settings file.
 
 Click **−** to stop the current task, pause voice input and hide to the tray. Click the tray icon to restore. **Ctrl+Alt+M** toggles visibility, with **Ctrl+Alt+F9** as a fallback. Click **×** on the bar to quit. The tray menu also offers Quit.
+
+### Waiting and retrying
+
+The bar shows elapsed time for the current phase. The model wait indicator changes color after 10 seconds. Quick opts into the `action_wait` session capability. Each action request has until `[llm].timeout_s` (60 seconds by default) to return its first content, regardless of keep-alives. Each planning request gets a separate deadline. Other clients retain their existing timeouts.
+
+**Retry** appears on the failure notice and in History for the latest typed request if it failed before the first step produced any output. It sends the original instruction once against the current screen and preserves drafts. Nothing is replayed automatically. Check the desktop before resubmitting a stopped or partially executed task.
 
 ## 液态玻璃 / Liquid glass
 

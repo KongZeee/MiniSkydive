@@ -29,6 +29,11 @@ Window {
     property var langList:["auto","zh-CN","en"]
     property var screens:["auto"].concat(ui.cfg.displays.map(function(i){return i.id}))
     function t(a,b){return ui.t(a,b)}
+    function retryTask(taskId){
+        // Retrying refreshes the list and destroys the clicked delegate synchronously.
+        hide()
+        bridge.retry(taskId)
+    }
     function index(a,k){return Math.max(0,a.indexOf(k))}
     function openTab(n){
         current=n
@@ -377,7 +382,17 @@ Window {
                             ColumnLayout {
                                 id:body;x:16;y:14;width:parent.width-32;spacing:6
                                 RowLayout {
-                                    Txt{text:task.modelData.time+"     "+(panel.ui.cn?({active:"执行中",done:"已完成",stopped:"已停止",failed:"失败"})[task.modelData.state]||task.modelData.state:task.modelData.state); color:panel.accent;font.pixelSize:12;Layout.fillWidth:true}
+                                    Txt{
+                                        text:task.modelData.time+"     "+(panel.ui.cn?
+                                             ({active:"执行中",done:"已完成",stopped:"已停止",failed:"失败",timeout:"响应超时"})[task.modelData.state]||task.modelData.state:
+                                             task.modelData.state)+(task.modelData.waitSeconds>=0 ? "  ·  "+task.modelData.waitSeconds+panel.t(" 秒"," s") : "")
+                                        color:panel.accent;font.pixelSize:12;Layout.fillWidth:true
+                                    }
+                                    RetryButton {
+                                        objectName:"historyRetry";ui:panel.ui
+                                        visible:task.modelData.retryable===true;enabled:!panel.ui.busy
+                                        onClicked:panel.retryTask(task.modelData.id)
+                                    }
                                     Tool {glyph:"copy";tip:panel.t("复制任务","Copy");size:15;ink:panel.sub;Layout.preferredHeight:25;onClicked:bridge.clipboard(task.modelData.title)}
                                     Tool {glyph:"refresh";tip:panel.t("填入输入框","Put back in bar");size:15;ink:panel.sub; Layout.preferredHeight:25;onClicked:{ui.restoreTask(task.modelData.title);panel.hide()}}
                                 }
