@@ -12,6 +12,8 @@ from urllib.request import Request
 
 import guarded_ui
 import miniskydive_win as ms
+import model_catalog
+import model_profiles
 
 from skydive_agent.actions.windows_executor import list_windows_displays
 from skydive_agent.agent.quick_plan import navigation
@@ -54,16 +56,50 @@ def preferences():
     )
     s = ms._load_saved_win_settings()
     c.update({k: s[k] for k in c if k in s})
-    c["hasKey"] = bool(s.get("token") or cfg.llm.api_key())
+    c["modelProfiles"] = model_profiles.options(s, cfg.llm)
+    c["hasKey"] = c["modelProfiles"][0]["hasKey"]
     c["hasAsrKey"] = bool(s.get("asr_api_key") or cfg.asr.api_key())
     c["zh"] = ms.resolve_language(c["ui_language"]) == "zh-CN"
     c["displays"] = [dict(id=str(d["id"]), name=d["name"]) for d in list_windows_displays()]
     return c
 
 
+def list_models(url, dialect, typed_key, profile_id=None):
+    """Read the credential in the worker, never expose it to the panel."""
+    key = typed_key.strip()
+    if not key:
+        with SETTINGS_LOCK:
+            saved = ms._load_saved_win_settings()
+            llm = load_config(PROFILE).llm
+            try:
+                key = model_profiles.lookup_key(saved, llm, profile_id, url, dialect)
+            except ValueError:
+                raise model_catalog.CatalogError("key") from None
+    return asyncio.run(model_catalog.fetch(url, dialect, key))
+
+
+def _write_settings(state):
+    path = ms._win_settings_path()
+    path.parent.mkdir(exist_ok=True, parents=True)
+    temp = path.with_name("settings-quick.tmp")
+    try:
+        temp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf8")
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def delete_profile(profile_id):
+    with SETTINGS_LOCK:
+        state = ms._load_saved_win_settings()
+        model_profiles.remove(state, load_config(PROFILE).llm, profile_id)
+        _write_settings(state)
+    return preferences()
+
+
 def save_options(fields):
     p = preferences()
-    allowed = (set(p) - {"zh", "displays", "hasKey", "hasAsrKey"}) | {"token", "asr_api_key"}
+    allowed = (set(p) - {"zh", "displays", "hasKey", "hasAsrKey", "modelProfiles"}) | {"token", "asr_api_key"}
     record = {k: v.strip() if isinstance(v, str) else v for k, v in fields.items() if k in allowed}
     for key in ("token", "asr_api_key"):
         if not record.get(key):
@@ -90,20 +126,20 @@ def save_options(fields):
         # Never silently send a previous provider's credential to a new endpoint.
         from urllib.parse import urlsplit
 
-        for key, token in (("url", "token"), ("asr_endpoint", "asr_api_key")):
-            if key in record and urlsplit(record[key])[:2] != urlsplit(p[key])[:2]:
-                if (
-                    state.get(token) or p["hasKey" if token == "token" else "hasAsrKey"]
-                ) and not record.get(token):
-                    raise ValueError("newkey")
+        if (
+            "asr_endpoint" in record and urlsplit(record["asr_endpoint"])[:2] != urlsplit(p["asr_endpoint"])[:2]
+            and p["hasAsrKey"] and not record.get("asr_api_key")
+        ):
+            raise ValueError("newkey")
         if record.get("url") and not record["url"].startswith(("https://", "http://", "ws://", "wss://")):
             raise ValueError("url")
+        connection = {k: record.pop(k) for k in ("dialect", "model", "url", "token") if k in record}
+        if connection or "profileId" in fields:
+            model_profiles.activate(
+                state, load_config(PROFILE).llm, connection, fields.get("profileId"), fields.get("profileName")
+            )
         state.update(record)
-        path = ms._win_settings_path()
-        path.parent.mkdir(exist_ok=True, parents=True)
-        temp = path.with_name("settings-quick.tmp")
-        temp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf8")
-        temp.replace(path)
+        _write_settings(state)
     return preferences()
 
 
@@ -112,6 +148,9 @@ class EventQueue:
         self.signal = signal
 
     def put(self, item):
+        signal = self.signal
+        if signal is None:
+            return
         kind, data = item
         if kind == "task":
             data = dict(data, rowkey=ms._session_task_id(data))
@@ -120,7 +159,7 @@ class EventQueue:
         if isinstance(data, tuple):
             data = list(data)
         try:
-            self.signal.emit(kind, data)
+            signal.emit(kind, data)
         except RuntimeError:
             pass
 
@@ -260,6 +299,7 @@ class Client(ms.MiniSkydiveWindowsClient):
             PYTHONPATH=str(ROOT / "src"),
             PYTHONUTF8="1",
             PYTHONUNBUFFERED="1",
+            SKYDIVE_QUICK_HISTORY_SCOPE=ms._load_saved_win_settings().get("quick_history_scope", ""),
             NO_PROXY="127.0.0.1,localhost,::1",
             no_proxy="127.0.0.1,localhost,::1",
         )

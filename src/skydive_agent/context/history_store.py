@@ -441,13 +441,20 @@ class HistoryStore:
         )
         self.include_legacy_sessions = include_legacy_sessions
         base_runs = Path(runs_dir).expanduser()
+        # Quick starts one backend per model connection. Legacy recall scans
+        # sibling sessions, so segregate their parent directories as well.
+        scope = os.environ.get("SKYDIVE_QUICK_HISTORY_SCOPE", "")
+        if scope and not re.fullmatch(r"[0-9a-f]{32}", scope):
+            raise ValueError("Invalid Quick history scope")
+        suffix = Path("profiles", scope) if scope else Path()
+        base_runs /= suffix
         try:
             candidate_frames = base_runs / self.session_id / "frames"
             candidate_frames.mkdir(parents=True, exist_ok=True)
         except OSError:
             from ..config import _default_user_data_dir
 
-            base_runs = _default_user_data_dir() / "runs"
+            base_runs = _default_user_data_dir() / "runs" / suffix
             (base_runs / self.session_id / "frames").mkdir(parents=True, exist_ok=True)
         self.runs_root = base_runs
         self.session_dir = base_runs / self.session_id

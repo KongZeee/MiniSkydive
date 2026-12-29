@@ -19,17 +19,19 @@ Window {
     property bool hearing: false
     property bool online: false
     property string phase: ""
+    property real taskStart: 0
     property real phaseStart: 0
+    property int phaseElapsed: 0
     property int elapsed: 0
-    function resetClock() {
-        phaseStart=bridge.clockSeconds()
-        elapsed=0
-    }
-    onBusyChanged:resetClock()
-    onPhaseChanged:resetClock()
+    onBusyChanged:{taskStart=phaseStart=bridge.clockSeconds();elapsed=phaseElapsed=0}
+    onPhaseChanged:{phaseStart=bridge.clockSeconds();phaseElapsed=0}
     Timer {
         interval:250; running:dock.busy && dock.visible; repeat:true
-        onTriggered:dock.elapsed=Math.floor(bridge.clockSeconds()-dock.phaseStart)
+        onTriggered:{
+            let now=bridge.clockSeconds()
+            dock.elapsed=Math.floor(now-dock.taskStart)
+            dock.phaseElapsed=Math.floor(now-dock.phaseStart)
+        }
     }
     function phaseText() {
         if (pending) return t("正在启动本地服务…","Starting local service…")
@@ -39,7 +41,7 @@ Window {
         if (phase==="LocalVideo") return t("正在确认视频页…","Checking the video page…")
         if (phase==="LocalVision") return t("正在本机识别窗口文字…","Reading the window locally…")
         if (phase==="LocalAction") return t("正在本机操作并核对结果…","Acting and verifying locally…")
-        if (phase==="Waiting") return elapsed>=10 ? t("模型响应较慢…","Still waiting…") :
+        if (phase==="Waiting") return phaseElapsed>=10 ? t("模型响应较慢…","Still waiting…") :
                                                    t("等待模型回复…","Waiting for model…")
         if (phase==="Planning") return t("正在规划…","Planning…")
         if (phase==="Verifying") return t("操作已执行，正在复核…","Actions ran. Verifying…")
@@ -107,6 +109,7 @@ Window {
             case "settings":dock.cfg=v; if(!dock.cfg.virtual_cursor)marks.hideCursor();break
             case "history":dock.recent=v;break
             case "session_started":dock.online=true;break
+            case "reset_model":dock.online=false;dock.taskBusy=false;dock.phase="";reply.hide();break
             case "started":dock.taskBusy=true;dock.phase="";reply.hide();break
             case "pending":dock.pending=v;if(v)reply.hide();break
             case "restore":if(v && !entry.text.length)entry.text=v;break
@@ -115,7 +118,7 @@ Window {
                 dock.taskBusy=v.state==="active"
                 if (!dock.taskBusy) dock.phase=""
                 if (dock.taskBusy) reply.hide()
-                if (dock.visible && (v.state==="timeout" || v.state==="failed")) reply.showFailure(v)
+                if (dock.visible && v.failureText) reply.showFailure(v)
                 if (dock.visible && v.state==="unverified")
                     dock.note(dock.t("已执行部分操作，复核未完成。请确认当前结果。","Some actions ran. Verification was unavailable. Check the result."))
                 if (dock.visible && v.state==="completed_unverified" && !reply.visible)
@@ -333,7 +336,7 @@ Window {
             Text {
                 objectName:"elapsedTime"
                 anchors.centerIn:parent; font.family:"Consolas";font.pixelSize:14;font.bold:true
-                color:dock.elapsed>=10 && dock.phase==="Waiting" ? (dock.light?"#904100":"#ffdf91") : dock.fg
+                color:dock.phaseElapsed>=10 && dock.phase==="Waiting" ? (dock.light?"#904100":"#ffdf91") : dock.fg
                 text:String(Math.floor(dock.elapsed/60)).padStart(2,"0")+":"+String(dock.elapsed%60).padStart(2,"0")
                 layer.enabled:dock.clearMaterial && visible
                 layer.effect:InkShadow {}
@@ -386,12 +389,7 @@ Window {
             bridge.dismiss(token)
         }
         function showFailure(row) {
-            var timed=row.state==="timeout"
-            var title=timed ? dock.t("模型响应超时","Model response timed out") : dock.t("任务失败","Task failed")
-            if (row.waitSeconds>=0) title+=dock.t(" · 已等待 "+row.waitSeconds+" 秒"," · Waited "+row.waitSeconds+" s")
-            var detail=row.retryable ? dock.t("尚未执行桌面操作。","No desktop actions were run.") :
-                                       dock.t("请先检查桌面，避免重复操作。","Check the desktop before resubmitting.")
-            showMessage(title+"\n"+detail,row.retryable ? row.id : "",true)
+            showMessage(row.failureText,row.retryable ? row.id : "",true)
         }
         function showMessage(txt,taskId,persistent){
             expire.stop()

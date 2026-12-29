@@ -44,6 +44,8 @@ import guarded_ui
 import local_apps
 import local_tasks
 import local_web
+import model_catalog
+import task_status
 import transport
 from glass import Glass, RimProvider
 from shortcuts import ToggleShortcut, offset_for_original
@@ -61,6 +63,7 @@ class Bridge(QObject):
         self.live = False
         self.client = None
         self.pending = None
+        self.request_started = None
         self.local_job = None
         self.recent_window = None
         self.pending_choices = None
@@ -86,6 +89,10 @@ class Bridge(QObject):
                 device_target="windows",
                 virtual_cursor=True,
             )
+            self.config["modelProfiles"] = [dict(
+                id="default", name="Local", url=self.config["url"], model=self.config["model"],
+                dialect=self.config["dialect"], hasKey=False,
+            )]
         self.fx.apply(self.config["theme"])
         self.incoming.connect(self.process, Qt.QueuedConnection)
         self.closed = False
@@ -116,6 +123,7 @@ class Bridge(QObject):
             self.discard_choices()
             self.recent_window = None
             self.pending = None
+            self.request_started = None
             if self.local_job:
                 key, cancel = self.local_job
                 cancel.set()
@@ -281,6 +289,8 @@ class Bridge(QObject):
                 self.process("say", output)
             return
         messages = {
+            "browser_missing": ("未识别默认浏览器，请指定浏览器名称。", "Default browser not recognized. Specify a browser."),
+            "no_main": ("未找到唯一的微信主窗口，未新开微信或切换到登录窗。", "No unique WeChat main window. Nothing was opened."),
             "missing": ("未找到对应的应用，请检查开始菜单。", "No matching app in the Start menu."),
             "not_running": ("没有可以切换的窗口。", "No open window to switch to."),
             "no_other": ("没有找到这个应用的另一个窗口。", "No other window found for this app."),
@@ -331,6 +341,7 @@ class Bridge(QObject):
         if not self.session or self.client.out_queue is None:
             self.pending = (kind, text)
             if kind == "text":
+                self.request_started = time.monotonic()
                 self.consume_retry()
             self.changed.emit("pending", True)
             self.client.start()
@@ -341,7 +352,9 @@ class Bridge(QObject):
                 return True
         else:
             self.client.tts_player.stop()
+            started = self.request_started or time.monotonic()
             if self.client._post_net("json", {"type": "input.text.append", "data": {"text": text}}):
+                self.request_started = started
                 self.consume_retry()
                 self.changed.emit("started", text)
                 return True
@@ -354,9 +367,11 @@ class Bridge(QObject):
         if self.pending and self.session and self.client and self.client.out_queue is not None:
             kind, text = self.pending
             self.pending = None
-            self.changed.emit("pending", False)
             if not self.request(kind, text) and text:
+                self.request_started = None
                 self.changed.emit("restore", text)
+            if not self.pending:
+                self.changed.emit("pending", False)
 
     @Slot(str, object)
     def process(self, kind, data):
@@ -391,6 +406,7 @@ class Bridge(QObject):
         elif kind == "status":
             name = data[0] if isinstance(data, list) else data
             if name in ("Offline", "Reconnecting"):
+                self.request_started = None
                 self.session = False
                 self.live = False
                 if self.client:
@@ -408,6 +424,9 @@ class Bridge(QObject):
             if not row:
                 self.consume_retry()
                 row = dict(id=key, title="", time=time.strftime("%H:%M"), notes=[], state="active")
+                if not key.startswith("local/"):
+                    row["startedAt"] = self.request_started or time.monotonic()
+                    self.request_started = None
                 self.tasks.insert(0, row)
                 del self.tasks[40:]
             row["title"] = str(data.get("title") or data.get("goal") or row["title"])
@@ -415,15 +434,17 @@ class Bridge(QObject):
             if data.get("outcome") in ("completed_unverified", "unverified"):
                 row["state"] = data["outcome"]
                 row["retryable"] = False
-            if data.get("outcome") == "error":
-                row["state"] = "timeout" if data.get("failure") == "timeout" else "failed"
-                row["waitSeconds"] = round(data["wait_s"]) if "wait_s" in data else -1
-                row["retryable"] = data.get("retryable") is True and not self.hidden and row is self.tasks[0]
             notes = data.get("notes", [])
             if notes:
                 row["notes"] = [str(n) for n in notes]
             elif data.get("note"):
                 row["notes"].append(str(data.get("note")))
+            if data.get("outcome") == "error":
+                if "startedAt" in row:
+                    data = dict(data, total_s=max(data.get("total_s", 0), time.monotonic() - row["startedAt"]))
+                row.update(task_status.failure(data, self.config["zh"], not self.hidden and row is self.tasks[0]))
+                if row["failureText"] not in row["notes"]:
+                    row["notes"].append(row["failureText"])
             self.changed.emit("history", self.tasks)
             data = row
         elif kind == "display_bounds":
@@ -439,22 +460,81 @@ class Bridge(QObject):
             )
         self.changed.emit(kind, data)
 
+    @Slot(int, str, str, str, str)
+    def fetchModels(self, request_id, url, dialect, typed_key, profile_id):
+        def run():
+            result = dict(id=request_id, models=[], error="")
+            try:
+                if TEST:
+                    raise model_catalog.CatalogError("preview")
+                result["models"] = transport.list_models(url, dialect, typed_key, profile_id)
+            except model_catalog.CatalogError as exc:
+                result["error"] = str(exc)
+            except Exception as exc:
+                log.warning("Model list: %s", type(exc).__name__)
+                result["error"] = "network"
+            if not self.closed:
+                try:
+                    self.incoming.emit("models", result)
+                except RuntimeError:
+                    pass  # Qt may already have destroyed the bridge on exit.
+
+        threading.Thread(target=run, daemon=True, name="model-list").start()
+
+    @Slot(str, result=bool)
+    def deleteProfile(self, profile_id):
+        if TEST or not profile_id:
+            return False
+        try:
+            self.config = transport.delete_profile(profile_id)
+        except (ValueError, OSError):
+            return False
+        self.changed.emit("settings", self.config)
+        return True
+
+    def disconnect_model(self):
+        """Start the next provider with fresh session context. Never block rendering on shutdown."""
+        old, self.client = self.client, None
+        if old:
+            old.ui_queue.signal = None
+            threading.Thread(target=old.close, name="close-previous-model", daemon=False).start()
+        self.session = False
+        self.request_started = None
+        self.consume_retry()
+        self.changed.emit("reset_model", True)
+
     @Slot("QVariantMap", result=str)
     def save(self, record):
         try:
+            current = self.config["modelProfiles"][0]["id"]
+            switching = (
+                record.get("profileId", current) != current or bool(record.get("token"))
+                or any(k in record and record[k] != self.config[k] for k in ("dialect", "url", "model"))
+            )
+            if switching and (
+                self.live or self.pending or self.request_started is not None
+                or (self.client and self.client.live_on) or any(t["state"] == "active" for t in self.tasks)
+            ):
+                return "busy"
             if TEST:
                 self.config.update({k: v for k, v in record.items() if k not in ("token", "asr_api_key")})
+                self.config["modelProfiles"] = [dict(
+                    id="default", name=record.get("profileName", "Local"), url=self.config["url"],
+                    model=self.config["model"], dialect=self.config["dialect"], hasKey=False,
+                )]
                 self.config["zh"] = transport.ms.resolve_language(self.config["ui_language"]) == "zh-CN"
             else:
                 self.config = transport.save_options(record)
-            if self.client:
+            if switching:
+                self.disconnect_model()
+            elif self.client:
                 self.client.options(self.config)
                 self.client.apply()
             self.changed.emit("settings", self.config)
             self.fx.apply(self.config["theme"])
             return ""
         except ValueError as e:
-            return "key" if str(e) == "newkey" else "format"
+            return {"newkey": "key", "name": "name", "duplicate": "duplicate", "vault": "vault"}.get(str(e), "format")
         except OSError:
             return "write"
 

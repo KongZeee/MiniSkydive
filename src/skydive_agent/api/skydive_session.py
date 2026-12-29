@@ -1120,7 +1120,10 @@ class SkydiveAppSession:
                 rec = self._tasks.get(self._active_task_id)
                 if ev.data.get("failure") and rec and rec.get("state") == "active":
                     # Deliver a single terminal update tied to this task, not a second, unscoped toast.
-                    for key in ("failure", "wait_s", "retryable"):
+                    for key in (
+                        "failure", "wait_s", "retryable", "failure_step", "total_s",
+                        "failure_cause", "provider_status", "inputs_completed", "tools_ran",
+                    ):
                         if key in ev.data:
                             rec[key] = ev.data[key]
                 else:

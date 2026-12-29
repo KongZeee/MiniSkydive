@@ -13,7 +13,7 @@ from skydive_agent.api.skydive_session import SkydiveAppSession
 from skydive_agent.audio.asr import MockASR
 from skydive_agent.cli import _make_synthetic_screen
 from skydive_agent.config import AppConfig
-from skydive_agent.llm.client import LLMCallResult
+from skydive_agent.llm.client import LLMCallResult, ModelResponseError
 from skydive_agent.types import ScreenFrame
 
 
@@ -24,9 +24,18 @@ class Model:
         self.last_usage = {}
         self.mode = mode
         self.entered = asyncio.Event()
+        self.calls = 0
 
     async def stream_fast_action(self, messages):
         self.entered.set()
+        self.calls += 1
+        if self.mode in ("gateway", "after_open", "during_open"):
+            if self.mode != "gateway" and self.calls == 1:
+                yield 'open_app "Synthetic"\n'
+                await asyncio.sleep(0.015)
+                if self.mode == "after_open":
+                    return
+            raise ModelResponseError("Fast action", error={"code": "429", "message": "secret-fixture"})
         if self.mode == "wait":
             await asyncio.Event().wait()
         if self.mode == "read":
@@ -134,6 +143,16 @@ def test_stop_during_wait_is_not_a_timeout(tmp_path):
     row, _ = asyncio.run(run_task(tmp_path, "wait", cancel=True))
     assert row["outcome"] == "cancelled"
     assert "retryable" not in row and "failure" not in row
+
+
+@pytest.mark.parametrize("mode,step,count", [("gateway", 1, 0), ("during_open", 1, 1), ("after_open", 2, 1)])
+def test_partial_progress_is_not_retryable_and_durations_are_separate(tmp_path, mode, step, count):
+    row, _ = asyncio.run(run_task(tmp_path, mode))
+    assert row["outcome"] == "error" and row["failure_cause"] == "stream"
+    assert row["provider_status"] == 429 and row["failure_step"] == step
+    assert row["inputs_completed"] == count and row["retryable"] == (count == 0)
+    assert row["total_s"] >= row.get("wait_s", 0)
+    assert "secret-fixture" not in str(row)
 
 
 def test_other_clients_keep_existing_deadlines(tmp_path):

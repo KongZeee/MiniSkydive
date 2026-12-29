@@ -21,6 +21,77 @@ Window {
     property bool clearMaterial:false
     property string family:ui.family
     property string notice:""
+    property int catalogId:0
+    property bool fetching:false
+    property var modelChoices:[]
+    readonly property var connectionsList:ui.cfg.modelProfiles||[]
+    readonly property var activeProfile:connectionsList[0]||({})
+    property var selectedProfile:({})
+    property string deleting:""
+    function loadProfile(profile){
+        resetCatalog()
+        cleanNotice.stop()
+        selectedProfile=profile||({})
+        profileName.text=selectedProfile.name||""
+        protocol.selected=index(protocols,selectedProfile.dialect)
+        endpoint.text=selectedProfile.url||""
+        modelName.text=selectedProfile.model==="your-vision-model"?"":(selectedProfile.model||"")
+        credential.clear()
+        notice=profile && profile.id!==activeProfile.id?t("保存后切换到选中的配置","Save to switch profiles."):""
+        if(!profile)profileName.forceActiveFocus()
+    }
+    function saveError(code){
+        switch(code){
+        case "key":return t("地址已变更，请重新填写密钥","Endpoint changed. Re-enter the key.")
+        case "name":return t("请填写配置名称","Enter a profile name.")
+        case "duplicate":return t("配置名称已存在，请换一个","That profile name is in use.")
+        case "vault":return t("无法读取密钥，请重新填写","Key unavailable. Re-enter the key.")
+        case "busy":return t("请先结束任务并暂停语音，再切换模型","Finish the task and pause voice first.")
+        case "write":return t("无法保存，请检查文件权限","Cannot write settings.")
+        default:return t("未保存，请检查字段","Not saved. Check the fields.")
+        }
+    }
+    function resetCatalog(){
+        ++catalogId
+        fetching=false
+        modelChoices=[]
+        picker.close()
+    }
+    function fetchModels(){
+        if(fetching)return
+        cleanNotice.stop()
+        notice=""
+        fetching=true
+        bridge.fetchModels(++catalogId, endpoint.text.trim(), protocols[protocol.selected], credential.text,selectedProfile.id||"")
+    }
+    function catalogError(code){
+        switch(code){
+        case "url":return t("请检查接口地址和协议","Check the endpoint and protocol.")
+        case "key":return t("地址已变更，请重新填写密钥","Endpoint changed. Re-enter the key.")
+        case "invalid_key":return t("密钥包含无效字符","Invalid characters in the key.")
+        case "401":case "403":return t("请检查密钥或访问权限","Check the key or permissions.")+" ("+code+")"
+        case "404":case "405":case "unsupported":return t("接口不支持列出模型，请手填","Listing unavailable. Enter a model ID.")
+        case "429":return t("请求过于频繁，请稍后重试","Rate limited. Try again later.")
+        case "redirect":return t("已阻止重定向，请填写最终地址","Redirect blocked. Use the final URL.")
+        case "timeout":return t("拉取超时，请稍后重试","Request timed out. Try again.")
+        case "format":return t("无法解析列表，请检查接口地址","Unexpected response. Check the URL.")
+        case "empty":return t("未返回可用模型，请手填","No models listed. Enter a model ID.")
+        case "large":return t("列表过大，请手填模型名","List too large. Enter a model ID.")
+        case "provider":return t("服务返回错误，请稍后重试","Provider error. Try again later.")
+        case "preview":return t("预览模式不连接服务","Offline preview.")
+        default:return t("无法连接，请检查网络或接口","Check your connection and endpoint.")
+        }
+    }
+    Connections {
+        target:bridge
+        function onChanged(kind,v){
+            if(kind!=="models" || v.id!==panel.catalogId || !panel.fetching)return
+            panel.fetching=false
+            if(v.error){panel.notice=panel.catalogError(v.error);return}
+            panel.modelChoices=v.models
+            if(panel.visible && panel.current===0)picker.open()
+        }
+    }
     property var nav:[t("模型连接","Connection"),t("语音","Voice"),t("桌面控制","Desktop"),t("外观","Appearance"),t("任务记录","History")]
     property var icons:["model","mic","desktop","sliders","history"]
     property var protocols:["deepseek","openai_realtime","gemini_live"]
@@ -47,10 +118,8 @@ Window {
     }
     function loadForm(){
         let v=ui.cfg
-        protocol.selected=index(protocols,v.dialect)
-        endpoint.text=v.url
-        modelName.text=v.model==="your-vision-model"?"":v.model
-        credential.clear(); asrKey.clear()
+        loadProfile(activeProfile)
+        asrKey.clear()
         asrMode.selected=v.asr_mode==="http"?1:0
         asrProfile.selected=index(profiles,v.asr_profile)
         speechUrl.text=v.asr_endpoint||""; speechModel.text=v.asr_model||""
@@ -72,8 +141,10 @@ Window {
         notice=""
     }
     function apply(){
+        cleanNotice.stop()
         let rec={
-            dialect:protocols[protocol.selected], url:endpoint.text,model:modelName.text.trim()||"your-vision-model",
+            profileId:selectedProfile.id||"",profileName:profileName.text.trim(),
+            dialect:protocols[protocol.selected], url:endpoint.text.trim(),model:modelName.text.trim()||"your-vision-model",
             token:credential.text, asr_api_key:asrKey.text, asr_mode:asrMode.selected?"http":"local",
             asr_profile:profiles[asrProfile.selected], asr_endpoint:speechUrl.text, asr_model:speechModel.text,
             tts_enabled:tts.checked,tts_mode:ttsMode.selected?"http":"native",
@@ -87,6 +158,9 @@ Window {
             guarded_navigation:quickPlan.checked,
             theme:themes[theme.selected],ui_language:langList[language.selected]
         }
+        if(!rec.profileName){
+            current=0;notice=saveError("name");profileName.forceActiveFocus();return
+        }
         if (protocol.selected===0 && !rec.url.match(/^https?:\/\/./)){
             current=0;notice=t("请填写 HTTP(S) 地址","Use an HTTP(S) endpoint");return
         }
@@ -94,15 +168,17 @@ Window {
             current=0;notice=t("请填写 WebSocket 地址","Use a WebSocket endpoint");return
         }
         let err=bridge.save(rec)
-        if (err){ notice= err==="key"?t("新服务需要单独填写密钥","Enter a key for the new endpoint"):t("未保存，请检查字段","Not saved. Check the fields.");return }
+        if(err){notice=saveError(err);return}
+        selectedProfile=activeProfile
+        profileName.text=activeProfile.name
         credential.clear();asrKey.clear()
         notice=t("设置已保存","Settings saved");cleanNotice.restart()
     }
     Timer {id:cleanNotice;interval:2700;onTriggered:panel.notice=""}
     onClosing: function(e){e.accepted=false;hide()}
-    onVisibleChanged:if(!visible){credential.clear();asrKey.clear()}
-    Shortcut {sequence:"Escape";onActivated:panel.hide()}
-    Shortcut {sequence:"Ctrl+S";onActivated:panel.apply()}
+    onVisibleChanged:if(!visible){resetCatalog();profilesMenu.close();credential.clear();asrKey.clear()}
+    Shortcut {sequence:"Escape";enabled:!picker.visible && !profilesMenu.visible;onActivated:panel.hide()}
+    Shortcut {sequence:"Ctrl+S";enabled:!picker.visible && !profilesMenu.visible;onActivated:panel.apply()}
 
     component Txt:Text {
         color:panel.fg;font.family:panel.family;font.pixelSize:14
@@ -212,6 +288,143 @@ Window {
             x:s.leftPadding+(s.availableWidth-width)*s.visualPosition;anchors.verticalCenter:parent.verticalCenter
         }
     }
+    Popup {
+        id:profilesMenu;objectName:"profilesMenu"
+        parent:panel.contentItem
+        x:204;y:64;width:panel.width-x-18;height:Math.min(panel.height-y-18,131+profileList.contentHeight)
+        modal:true;focus:true;padding:18
+        closePolicy:Popup.CloseOnEscape|Popup.CloseOnPressOutside
+        onClosed:panel.deleting=""
+        background:Rectangle{radius:17;color:panel.light?"#f4f8fd":"#182536";border.color:panel.edge}
+        contentItem:ColumnLayout {
+            spacing:10
+            RowLayout {
+                Layout.fillWidth:true
+                Txt {text:panel.t("选择模型配置","Model profiles");font.weight:Font.DemiBold;font.pixelSize:17;Layout.fillWidth:true}
+                Tool {glyph:"close";ink:panel.sub;tip:panel.t("关闭","Close");onClicked:profilesMenu.close()}
+            }
+            ListView {
+                id:profileList;objectName:"profileList"
+                Layout.fillHeight:true;Layout.fillWidth:true;clip:true;spacing:5
+                model:panel.connectionsList
+                ScrollBar.vertical:ScrollBar{}
+                delegate:Rectangle {
+                    id:pr;required property var modelData;required property int index
+                    readonly property bool active:modelData.id===panel.activeProfile.id
+                    width:profileList.width-10;height:65;radius:11
+                    color:pickProfile.hovered?"#26538def":pr.active?"#1c538def":panel.ui.card
+                    border.color:pr.active?panel.accent:panel.edge
+                    AbstractButton {
+                        id:pickProfile;objectName:"pickProfile"+pr.index
+                        anchors.fill:parent;anchors.rightMargin:removeProfile.visible?removeProfile.width+15:0
+                        hoverEnabled:true;Accessible.name:pr.modelData.name
+                        HoverHandler{cursorShape:Qt.PointingHandCursor}
+                        onClicked:{panel.loadProfile(pr.modelData);profilesMenu.close()}
+                        contentItem:Column {
+                            leftPadding:13;topPadding:10;spacing:4
+                            Txt {
+                                width:parent.width-20;elide:Text.ElideRight;font.weight:Font.DemiBold
+                                text:(pr.active?panel.t("使用中  ·  ","Active  ·  "):"")+pr.modelData.name
+                                color:pr.active?panel.accent:panel.fg
+                            }
+                            Txt {
+                                width:parent.width-20;elide:Text.ElideMiddle;font.pixelSize:12;color:panel.sub
+                                text:pr.modelData.model+"  ·  "+pr.modelData.url.replace(/^\w+:\/\//,"").split("/")[0]
+                            }
+                        }
+                    }
+                    Btn {
+                        id:removeProfile;objectName:"removeProfile"+pr.index
+                        anchors.verticalCenter:parent.verticalCenter;anchors.right:parent.right;anchors.rightMargin:10
+                        visible:!pr.active;leftPadding:12;rightPadding:12
+                        text:panel.deleting===pr.modelData.id?panel.t("确认删除","Confirm"):panel.t("删除","Remove")
+                        onClicked:{
+                            let id=pr.modelData.id
+                            if(panel.deleting!==id){panel.deleting=id;return}
+                            panel.deleting=""
+                            if(!bridge.deleteProfile(id)){
+                                profilesMenu.close()
+                                panel.notice=panel.t("删除失败","Could not remove profile.")
+                            }else if(panel.selectedProfile.id===id)panel.loadProfile(panel.activeProfile)
+                        }
+                    }
+                }
+            }
+            Foot {text:panel.t("选中后可编辑，点击「保存并应用」完成切换。","Select to edit. Save & apply to switch.")}
+        }
+    }
+    Popup {
+        id:picker;objectName:"modelPicker"
+        parent:panel.contentItem
+        x:204;y:64;width:panel.width-x-18;height:panel.height-y-18
+        modal:true;focus:true;padding:18
+        closePolicy:Popup.CloseOnEscape|Popup.CloseOnPressOutside
+        background:Rectangle{radius:17;color:panel.light?"#f4f8fd":"#182536";border.color:panel.edge}
+        function choose(i){
+            if(i<0 || i>=choices.count)return
+            modelName.text=choices.model[i]
+            close()
+            modelName.forceActiveFocus()
+            panel.notice=panel.t("已选中，保存后生效","Save to apply this model.")
+            cleanNotice.restart()
+        }
+        onOpened:{
+            search.clear()
+            let i=panel.modelChoices.indexOf(modelName.text)
+            choices.currentIndex=Math.max(0,i)
+            choices.positionViewAtIndex(choices.currentIndex,ListView.Contain)
+            search.forceActiveFocus()
+        }
+        contentItem:ColumnLayout {
+            spacing:10
+            RowLayout {
+                Layout.fillWidth:true
+                Txt {text:panel.t("选择模型","Choose a model");font.weight:Font.DemiBold;font.pixelSize:17}
+                Txt {text:choices.count+" / "+panel.modelChoices.length;Layout.fillWidth:true;color:panel.sub;font.pixelSize:12}
+                Tool {glyph:"close";ink:panel.sub;tip:panel.t("关闭","Close");onClicked:picker.close()}
+            }
+            Field {
+                id:search;objectName:"modelSearch";placeholderText:panel.t("搜索模型名称","Search model IDs")
+                Keys.onDownPressed:choices.incrementCurrentIndex()
+                Keys.onUpPressed:choices.decrementCurrentIndex()
+                onAccepted:picker.choose(choices.currentIndex)
+            }
+            ListView {
+                id:choices;objectName:"modelList"
+                Layout.fillHeight:true;Layout.fillWidth:true;clip:true;spacing:2
+                model:{
+                    let term=search.text.trim().toLowerCase()
+                    return term?panel.modelChoices.filter(s=>s.toLowerCase().includes(term)):panel.modelChoices
+                }
+                onModelChanged:currentIndex=count?0:-1
+                ScrollBar.vertical:ScrollBar{}
+                Txt {
+                    visible:!choices.count;anchors.centerIn:parent;color:panel.sub
+                    text:panel.t("没有匹配的模型","No matching models")
+                }
+                delegate:AbstractButton {
+                    id:option
+                    required property int index
+                    required property string modelData
+                    objectName:"modelOption"+index
+                    width:choices.width-12;height:37;leftPadding:11;rightPadding:11
+                    hoverEnabled:true;Accessible.name:modelData
+                    onClicked:picker.choose(index)
+                    HoverHandler{cursorShape:Qt.PointingHandCursor}
+                    contentItem:Txt {
+                        text:(option.modelData===modelName.text?"✓  ":"")+option.modelData
+                        elide:Text.ElideMiddle;color:option.modelData===modelName.text?panel.accent:panel.fg
+                    }
+                    background:Rectangle {
+                        radius:9;color:option.down||option.ListView.isCurrentItem?"#33538def":option.hovered?"#2189bfff":"transparent"
+                    }
+                    ToolTip.visible:hovered && contentItem.truncated
+                    ToolTip.text:modelData;ToolTip.delay:500
+                }
+            }
+            Foot {text:panel.t("列表由服务商提供，请选择支持图像输入的模型。","Check that your chosen model supports image input.")}
+        }
+    }
     Frost {
         id:sheet
         anchors.fill:parent;sheet:true;radius:22;light:panel.light;glass:panel.ui.glass
@@ -276,6 +489,11 @@ Window {
             anchors.left:side.right;anchors.right:parent.right;anchors.bottom:parent.bottom;anchors.top:parent.top
             anchors.leftMargin:29;anchors.rightMargin:21
             Txt {x:0;y:25;text:panel.nav[panel.current];font.pixelSize:21;font.weight:Font.DemiBold}
+            Txt {
+                visible:panel.current===0;x:161;y:28;width:parent.width-x-55
+                horizontalAlignment:Text.AlignRight;elide:Text.ElideRight;font.pixelSize:13;color:panel.accent
+                text:panel.t("使用中  ·  ","Active  ·  ")+(panel.activeProfile.name||"")
+            }
             Tool {anchors.right:parent.right;y:18;glyph:"close";ink:panel.sub;tip:panel.t("关闭","Close");onClicked:panel.hide()}
             StackLayout {
                 id:stack
@@ -284,12 +502,32 @@ Window {
                 onCurrentIndexChanged:pageFade.restart()
                 NumberAnimation on opacity{ id:pageFade; from:.42;to:1; duration:175; running:false }
                 Page {
-                    Head{text:panel.t("接口类型","Protocol")}
+                    RowLayout {
+                        Layout.fillWidth:true;spacing:9
+                        Txt {text:panel.t("配置名称","Name");font.pixelSize:13;color:panel.sub}
+                        Field {
+                            id:profileName;objectName:"profileName";maximumLength:64
+                            placeholderText:panel.t("本地模型","Profile name")
+                            Accessible.name:panel.t("配置名称","Profile name")
+                        }
+                        Btn {
+                            objectName:"showProfiles";text:panel.t("选择配置  ▾","Profiles  ▾")
+                            Layout.preferredHeight:39
+                            onClicked:profilesMenu.open()
+                        }
+                        Btn {
+                            objectName:"addProfile";text:panel.t("＋ 新建","+ New")
+                            Layout.preferredHeight:39
+                            onClicked:panel.loadProfile(null)
+                        }
+                    }
                     Rail {
                         id:protocol; options:["HTTP VLM","OpenAI Realtime","Gemini Live"]
                         onPicked:function(i){
-                            if(i===panel.index(panel.protocols,ui.cfg.dialect)){
-                                endpoint.text=ui.cfg.url;modelName.text=ui.cfg.model==="your-vision-model"?"":ui.cfg.model
+                            panel.resetCatalog()
+                            let p=panel.selectedProfile
+                            if(p.id && i===panel.index(panel.protocols,p.dialect)){
+                                endpoint.text=p.url;modelName.text=p.model==="your-vision-model"?"":p.model
                             }else{
                                 endpoint.text=["","wss://api.openai.com/v1/realtime","wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"][i]
                                 modelName.text=""
@@ -305,15 +543,42 @@ Window {
                             implicitWidth:contentItem.implicitWidth;implicitHeight:23
                             contentItem:Txt {text:panel.t("填入 DeepSeek 地址","DeepSeek endpoint");font.pixelSize:12;color:panel.accent}
                             HoverHandler{cursorShape:Qt.PointingHandCursor}
-                            onClicked:{endpoint.text="https://api.deepseek.com/v1";modelName.clear();credential.clear();modelName.forceActiveFocus()}
+                            onClicked:{panel.resetCatalog();endpoint.text="https://api.deepseek.com/v1";modelName.clear();credential.clear();modelName.forceActiveFocus()}
                         }
                     }
-                    Field {id:endpoint;objectName:"url";placeholderText:"https://api.example.com/v1"}
-                    Head{text:panel.t("视觉模型","Vision model")}
-                    Field {id:modelName;objectName:"model";placeholderText:panel.t("填写支持图像输入的模型名称","Enter a vision model ID")}
+                    Field {
+                        id:endpoint;objectName:"url";placeholderText:"https://api.example.com/v1"
+                        onTextEdited:{panel.resetCatalog();credential.clear();panel.notice=""}
+                    }
+                    RowLayout {
+                        Layout.fillWidth:true
+                        Head{text:panel.t("视觉模型","Vision model")}
+                        AbstractButton {
+                            objectName:"reopenModels";visible:panel.modelChoices.length>0
+                            implicitWidth:contentItem.implicitWidth;implicitHeight:20
+                            contentItem:Txt {text:panel.t("查看列表","View list")+" ("+panel.modelChoices.length+")";font.pixelSize:12;color:panel.accent}
+                            HoverHandler{cursorShape:Qt.PointingHandCursor}
+                            onClicked:picker.open()
+                        }
+                    }
+                    RowLayout {
+                        Layout.fillWidth:true;spacing:9
+                        Field {id:modelName;objectName:"model";placeholderText:panel.t("填写或选择视觉模型","Enter or select a vision model")}
+                        Btn {
+                            objectName:"fetchModels";Layout.preferredHeight:39
+                            text:panel.fetching?panel.t("拉取中…","Loading…"):panel.t("拉取模型列表","Fetch models")
+                            enabled:!panel.fetching && !!endpoint.text.trim()
+                            opacity:enabled?1:.58
+                            onClicked:panel.fetchModels()
+                        }
+                    }
                     Head{text:panel.t("API 密钥","API key")}
-                    Field {id:credential;objectName:"secret";echoMode:TextInput.Password;placeholderText:ui.cfg.hasKey?panel.t("已保存 · 留空保留","Saved · leave blank to keep"):panel.t("使用本地模型时可留空","Optional for local inference")}
-                    Foot {text:panel.t("使用云端模型会发送屏幕画面和指令，可能产生费用。密钥沿用原版的本机设置文件。","Cloud providers receive screen images and requests and may charge fees. Keys use the original local settings file.")}
+                    Field {
+                        id:credential;objectName:"secret";echoMode:TextInput.Password
+                        placeholderText:panel.selectedProfile.hasKey && endpoint.text.trim()===panel.selectedProfile.url?panel.t("已保存 · 留空保留","Saved · leave blank to keep"):panel.t("使用本地模型时可留空","Optional for local inference")
+                        onTextEdited:{panel.resetCatalog();panel.notice=""}
+                    }
+                    Foot {text:panel.t("云端推理会发送屏幕画面和指令，可能产生费用。拉取列表只查询模型。","Cloud inference sends screen images and instructions and may incur fees. Fetch only requests model names.")}
                 }
                 Page {
                     Head {text:panel.t("语音识别","Speech recognition")}
@@ -400,10 +665,9 @@ Window {
                                 RowLayout {
                                     Txt{
                                         text:task.modelData.time+"     "+(panel.ui.cn?
-                                             ({active:"执行中",done:"已完成",stopped:"已停止",failed:"失败",timeout:"响应超时",
+                                             ({active:"执行中",done:"已完成",stopped:"已停止",failed:"失败",timeout:"响应超时",interrupted:"已中断 · 结果待确认",
                                                choice:"待选择",dispatched:"已交给浏览器",partial:"部分完成",completed_unverified:"已执行 · 未复核",unverified:"结果待确认"})[task.modelData.state]||task.modelData.state:
-                                             ({choice:"Choose a match",dispatched:"Sent to browser",partial:"Partial",completed_unverified:"Executed · not verified",unverified:"Check result"})[task.modelData.state]||task.modelData.state)
-                                             +(task.modelData.waitSeconds>=0 ? "  ·  "+task.modelData.waitSeconds+panel.t(" 秒"," s") : "")
+                                             ({choice:"Choose a match",interrupted:"Interrupted · Check result",dispatched:"Sent to browser",partial:"Partial",completed_unverified:"Executed · not verified",unverified:"Check result"})[task.modelData.state]||task.modelData.state)
                                         color:panel.accent;font.pixelSize:12;Layout.fillWidth:true
                                     }
                                     RetryButton {

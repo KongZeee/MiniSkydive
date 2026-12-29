@@ -24,6 +24,32 @@ import httpx
 from ..config import LLMConfig, sanitize_api_token, sanitize_ascii_field
 
 
+class ModelResponseError(RuntimeError):
+    """Keep a small, safe error category instead of copying a provider's response body."""
+
+    def __init__(self, stage: str, *, status: int | None = None, error: Any = None):
+        self.cause = "http" if status else "stream"
+        self.status = status
+        aliases = {
+            "rate_limit_exceeded": "rate_limit", "rate_limit_error": "rate_limit",
+            "insufficient_quota": "quota", "insufficient_balance": "quota",
+            "context_length_exceeded": "context", "model_not_found": "model",
+            "invalid_api_key": "auth", "authentication_error": "auth",
+            "server_error": "server", "overloaded_error": "server",
+        }
+        if isinstance(error, dict):
+            for field in ("code", "type", "status"):
+                code = error.get(field)
+                if isinstance(code, str) and code.lower() in aliases:
+                    self.cause = aliases[code.lower()]
+                    break
+                if self.status is None and isinstance(code, (str, int)) and len(str(code)) == 3:
+                    if str(code).isascii() and str(code).isdigit() and 400 <= int(code) <= 599:
+                        self.status = int(code)
+        label = f"HTTP {status}" if status else "stream error"
+        super().__init__(f"{stage} LLM {label} ({self.cause}, {self.status or 'unknown'})")
+
+
 def _is_temperature_rejection(status_code: int, body: str) -> bool:
     if status_code != 400 or "temperature" not in body.lower():
         return False
@@ -332,7 +358,7 @@ class UnifiedDualModeLLM:
                         if "temperature" in payload and _is_temperature_rejection(resp.status_code, body):
                             self._omit_temperature = True
                             continue
-                        raise RuntimeError(f"Fast action LLM HTTP {resp.status_code}: {body}")
+                        raise ModelResponseError("Fast action", status=resp.status_code)
                     self._uploaded_img_keys.update(newly_sent)
                     async for line in resp.aiter_lines():
                         if not line or not line.startswith("data:"):
@@ -346,7 +372,7 @@ class UnifiedDualModeLLM:
                             continue
                         if ev.get("error") is not None:
                             # Normal stream completion would flush a potentially truncated action.
-                            raise RuntimeError("Fast action LLM stream error")
+                            raise ModelResponseError("Fast action", error=ev["error"])
                         if isinstance(ev.get("usage"), dict):
                             self.last_usage = ev["usage"]
                         choices = ev.get("choices") or []
@@ -403,7 +429,7 @@ class UnifiedDualModeLLM:
         assert resp is not None
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         if resp.status_code >= 400:
-            raise RuntimeError(f"Reflection LLM HTTP {resp.status_code}: {resp.text[:300]}")
+            raise ModelResponseError("Reflection", status=resp.status_code)
         data = resp.json()
         usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
         self.last_usage = usage

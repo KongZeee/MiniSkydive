@@ -24,11 +24,23 @@
 | 停止任务 | Esc 或红色停止按钮 |
 | 重试 | 超时提示或「任务记录」里的「重试」按钮 |
 
+### 保存和切换模型配置
+
+1. 在「模型连接」里，第一栏是配置名称，顶部「使用中」标出当前配置。首次打开时会自动识别原有设置，不会改写文件。
+2. 点「新建」，填写名称、协议、接口地址和密钥。本地免密服务可把密钥留空。点「拉取模型列表」，搜索并点选模型，或用方向键和回车选择。也可以手填。列表只代表接口列出的模型，请确认所选模型支持图片输入。
+3. 点「保存并应用」启用当前表单。以后用「选择配置」载入另一套，检查后再点「保存并应用」。切换前请结束任务并暂停语音。删除非当前配置需要再次点「确认删除」，本机任务历史会保留。
+
+拉取列表只请求模型元数据，不发送截图、指令或聊天历史。兼容 OpenAI 风格的模型列表和标准 Gemini Live 地址。改动服务地址或协议时请重新填写密钥。每套配置使用自己的历史目录。切换连接会关闭原有后端会话，下次需要模型时重新连接。切回同一配置可以继续使用该配置的历史。
+
+为兼容原版，使用中的密钥沿用原有本机设置文件的明文格式。切走时，Quick 用 Windows 当前用户的 DPAPI 加密保存该配置的密钥。请勿分享设置文件。切换配置不会更改语音和界面偏好。
+
 ### 本机快速打开应用
 
 在「设置 → 桌面控制」开启「在本机打开或切换常用应用」（默认开启）。操作设备为 Windows、语音暂停且当前没有任务时，输入「打开微信」「启动计算器」或「切换到 Chrome」可以直接执行。也可用「打开 wx」「打开 jsq」「打开 jishiben」。本机确认窗口后，两分钟内紧接着输入「另一个窗口的」可切换到同一应用的另一个窗口。这个入口不启动模型服务、不截图，也不向模型提交指令。任务记录显示本机处理耗时。
 
 支持微信、飞书、QQ、钉钉、Chrome、Edge、Firefox、计算器、记事本、画图、系统设置和文件资源管理器。第三方应用依赖可识别的开始菜单快捷方式。优先切换已有窗口，「切换到」只查找已打开的窗口。程序会检查目标是否到达前台，无法确认时会提示检查，不会自动重复启动。
+
+「打开浏览器」按 Windows 的 HTTPS 默认程序选择 Edge、Chrome、Firefox、Brave、Vivaldi 或 Opera。「打开已经登录的微信」只尝试恢复唯一可辨认的微信主窗口，依据窗口类、托盘归属和还原尺寸识别。它不会新开微信、尝试登录或读取聊天内容，也不能验证账号的联网状态。若有多个主窗口或无法确认，会停止并提示。含有后续操作的指令会按完整目标处理。
 
 ### 本机识别和多步指令
 
@@ -57,11 +69,13 @@ Quick 优先按原名匹配，也能识别窗口标题的一部分、所在进�
 
 未匹配的指令和语音任务可能向配置的模型发送屏幕和指令。「加速文字任务和连续导航」默认开启。语音暂停时，适用的 Windows 文字请求使用较短的执行提示。第一条点击指令完整到达后即可执行，后面最多三项按用户点名的顺序重新查找并确认。焦点、进程或用户输入发生变化时停止连续选择。查找不到目标时重新观察屏幕，已执行但未能确认的动作不会自动重放。关闭开关可恢复原执行提示。复核仍使用原规划器。
 
-直接使用 DeepSeek 官方接口时，常规文字任务通常只重发最近两轮图片。保留完整的本机会话记录，比较、回顾等任务可使用更早的画面。程序可在输出流结束前准备操作后的画面。若又收到动作或画面已经过期，则丢弃这张预备画面。若画面明显改变并趋于稳定，部分单独等待步骤可以提前结束。用户明确指定时长、画面不变或持续变化时，保留原有等待。
+启用文字任务提速或直接使用 DeepSeek 官方接口时，常规文字任务通常只重发最近两轮图片。保留完整的本机会话记录，比较、回顾等任务可使用更早的画面。程序可在输出流结束前准备操作后的画面。若又收到动作或画面已经过期，则丢弃这张预备画面。若画面明显改变并趋于稳定，部分单独等待步骤可以提前结束。用户明确指定时长、画面不变或持续变化时，保留原有等待。
 
 ### 等待和重试
 
-悬浮条显示当前阶段和已用时间。等待模型 10 秒后，计时会变色。每一步等待首个正文片段的上限取自 `config.toml` 的 `[llm].timeout_s`，默认 60 秒。保活消息不会重置计时。开始收到正文后解除首字时限。每次规划请求也有独立的等待上限，多步任务可以持续更久。
+悬浮条显示当前阶段和任务总耗时。单步等待模型 10 秒后，计时会变色。每一步等待首个正文片段的上限取自 `config.toml` 的 `[llm].timeout_s`，默认 60 秒。保活消息不会重置计时。开始收到正文后解除首字时限。每次规划请求也有独立的等待上限，多步任务可以持续更久。
+
+如果模型响应中断，弹窗和任务记录会区分任务总耗时、本步等待和已执行的桌面操作。前面已有操作时，状态为「已中断 · 结果待确认」，不会自动重放。
 
 如果最近一次文字任务在第一步收到正文前失败，可以点「重试」重新发送原指令。程序不会自动重试。点击后会读取当前屏幕，保留输入框中的草稿。手动停止、已收到部分输出或已开始操作的任务不提供直接重试。请先核对桌面，再决定是否重新提交。
 
@@ -77,9 +91,17 @@ The microphone starts paused. Select a vision model and endpoint in Settings bef
 
 Click **−** to stop the current task, pause voice input and hide to the tray. Click the tray icon to restore. **Ctrl+Alt+M** toggles visibility, with **Ctrl+Alt+F9** as a fallback. Click **×** on the bar to quit. The tray menu also offers Quit.
 
+### Model profiles
+
+In **Connection**, edit the current profile name or use **New** for another provider. **Fetch models** requests model names without sending a screenshot or a prompt. Search and select a model that supports images or enter its ID manually. The provider may list text-only models as well. **Profiles** loads a saved connection into the form. **Save & apply** activates it. Finish the current task and pause voice before switching. Only inactive profiles can be removed. Their local history stays on disk.
+
+The original settings become the first profile. The active credential uses the original plaintext Windows settings format for compatibility. Inactive keys are protected with the current Windows user's DPAPI. Each profile has a separate history directory. Changing connections closes the old session and starts the new backend on demand.
+
 ### Local app commands
 
 With Windows selected, voice paused and no active task, try **Open Calculator** or **Switch to WeChat**. Direct commands reuse an existing window first. Switch-only commands never launch a missing app. History shows the local duration. Foreground verification can fail if Windows blocks focus changes. Quick reports the result without launching twice.
+
+**Open the browser** resolves the default Windows HTTPS handler. **打开已经登录的微信** only restores a uniquely identified WeChat main window. It cannot verify account connectivity and never starts another instance or interacts with sign-in.
 
 Opening an app directly skips screen capture and model requests. Disable it under **Desktop → Open or switch supported apps locally**. The separate local workflow switch enables the Chinese examples above, including window placement, standard Calculator, reading or finding text and filling an empty search field without pressing Enter. Quick parses the entire command before acting. It measures the target window, uses Windows OCR on that window only and can read accessible labels when needed. Focus loss or ambiguous input controls stop local execution. No model receives the local result.
 
@@ -91,11 +113,11 @@ Website commands can open a supported site or pass a search term to that site. A
 
 Unmatched instructions and speech can send screen images and instructions to the configured model. **Speed up typed tasks and navigation** enables a shorter fast prompt on supported paused Windows sessions. A streamed click may be followed by up to three requested navigation labels. Quick resolves and verifies each item locally. Focus changes, new input or an uncertain selection stop the sequence. The original planner still verifies completion.
 
-Quick can prepare the post-action frame during the remaining stream. Another action or a stale frame invalidates it. Ordinary typed tasks on the public DeepSeek API send the last two visual turns while preserving local history and explicit comparisons. Quick can shorten a standalone model wait after a visible transition settles. Explicitly timed requests keep their original wait. The public DeepSeek API skips the initial proxy and vLLM metadata probes. Custom endpoints retain discovery.
+Quick can prepare the post-action frame during the remaining stream. Another action or a stale frame invalidates it. With typed task acceleration enabled or on the public DeepSeek API, ordinary typed tasks send the last two visual turns while preserving local history and explicit comparisons. Quick can shorten a standalone model wait after a visible transition settles. Explicitly timed requests keep their original wait. The public DeepSeek API skips the initial proxy and vLLM metadata probes. Custom endpoints retain discovery.
 
 ### Waiting and retrying
 
-The bar shows elapsed time for the current phase. The model wait indicator changes color after 10 seconds. Quick opts into the `action_wait` session capability. Each action request has until `[llm].timeout_s` (60 seconds by default) to return its first content, regardless of keep-alives. Each planning request gets a separate deadline. Other clients retain their existing timeouts.
+The bar shows total task time. The model wait indicator changes color after 10 seconds in the current request. On interruption, the popup and history distinguish total time from the last wait and report earlier actions. Quick opts into the `action_wait` session capability. Each action request has until `[llm].timeout_s` (60 seconds by default) to return its first content, regardless of keep-alives. Each planning request gets a separate deadline. Other clients retain their existing timeouts.
 
 **Retry** appears on the failure notice and in History for the latest typed request if it failed before the first step produced any output. It sends the original instruction once against the current screen and preserves drafts. Nothing is replayed automatically. Check the desktop before resubmitting a stopped or partially executed task.
 

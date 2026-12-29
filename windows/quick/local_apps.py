@@ -6,6 +6,7 @@ import re
 import time
 from ctypes import wintypes as wt
 from dataclasses import dataclass
+from enum import IntEnum
 from functools import lru_cache
 from pathlib import Path
 
@@ -22,13 +23,24 @@ class App:
     system: str = ""
 
 
+class Mode(IntEnum):
+    OPEN = 0
+    SWITCH = 1
+    MAIN = 2
+
+
+WECHAT = App(("微信", "WeChat", "Weixin", "WX"), ("weixin.exe", "wechat.exe"))
+BROWSER = App(
+    ("浏览器", "默认浏览器", "网页浏览器", "browser", "default browser", "web browser"),
+    ("msedge.exe", "chrome.exe", "firefox.exe", "brave.exe", "vivaldi.exe", "opera.exe"),
+)
 APPS = (
-    App(("微信", "WeChat", "Weixin", "WX"), ("weixin.exe", "wechat.exe")),
+    WECHAT,
     App(("飞书", "Feishu", "Lark"), ("feishu.exe", "lark.exe")),
     App(("QQ", "腾讯QQ"), ("qq.exe",)),
     App(("钉钉", "DingTalk"), ("dingtalk.exe", "dingtalklauncher.exe")),
     App(("谷歌浏览器", "Chrome", "Google Chrome"), ("chrome.exe",)),
-    App(("Edge", "Microsoft Edge", "微软浏览器"), ("msedge.exe",)),
+    App(("Edge", "Microsoft Edge", "微软浏览器", "Edge浏览器"), ("msedge.exe",)),
     App(("火狐", "Firefox", "Mozilla Firefox"), ("firefox.exe",)),
     App(("计算器", "Calculator", "calc"), ("calculatorapp.exe", "calculator.exe", "calc.exe"), "calc.exe"),
     App(("记事本", "Notepad"), ("notepad.exe",), "notepad.exe"),
@@ -39,6 +51,7 @@ APPS = (
         ("explorer.exe",),
         "explorer.exe",
     ),
+    BROWSER,
 )
 _BY_NAME = {name.casefold(): app for app in APPS for name in app.names}
 
@@ -64,8 +77,14 @@ def by_name(text):
 
 
 _COMMAND = re.compile(
-    r"(?:(?:请)?(?:帮我)?(打开|启动|切换到|切到)\s*|(?:please\s+)?(open|launch|switch to)\s+)([^\r\n]+?)\s*[。.!！]?",
+    r"(?:(?:请)?(?:帮我|给我)?(打开|启动|切换到|切到|切回)(?:一下)?\s*|"
+    r"(?:please\s+)?(open|launch|switch to)\s+(?:the\s+)?)([^\r\n]+?)\s*[。.!！]?",
     re.IGNORECASE,
+)
+_RUNNING = re.compile(r"^(?:已(?:经)?打开|正在运行|后台运行|后台|最小化)的\s*")
+_SIGNED_IN = r"(?:已(?:经)?登[录陆](?:了|成功)?|登[录陆]着)"
+_MAIN = re.compile(
+    rf"(?:{_SIGNED_IN}的\s*(.+?)|(.+?)(?:的?主窗口|的?主界面|[，,]?\s*{_SIGNED_IN}的(?:那个)?))"
 )
 _OTHER_WINDOW = re.compile(
     r"(?:请)?(?:帮我)?(?:打开|切换到|切到|换到|换成|换|是|我要|要)?\s*"
@@ -103,13 +122,43 @@ def other_window(text, recent):
 
 def match(text):
     """Never infer intent from a substring, prefix, shell command, path or URL."""
+    if not text or len(text) > 96 or not text.isprintable():
+        return None
     m = _COMMAND.fullmatch(text.strip())
     if not m:
         return None
-    app = by_name(m[3])
+    target = m[3].strip()
+    if main := _MAIN.fullmatch(target):
+        name = (main[1] or main[2]).strip().removesuffix("窗口")
+        return (WECHAT, Mode.MAIN) if by_name(name) == WECHAT else None
+    switch = (m[1] or m[2]).casefold() in ("切换到", "切到", "切回", "switch to")
+    if running := _RUNNING.match(target):
+        switch = True
+        target = target[running.end() :]
+    app = by_name(re.sub(r"(?:的?窗口| window)$", "", target, flags=re.IGNORECASE).strip())
     if not app:
         return None
-    return app, (m[1] or m[2]).casefold() in ("切换到", "切到", "switch to")
+    return app, Mode.SWITCH if switch else Mode.OPEN
+
+
+def browser_target():
+    """Ask Windows for the HTTPS handler executable, never run its command line."""
+    query = ct.WinDLL("shlwapi").AssocQueryStringW
+    query.argtypes = [wt.DWORD, wt.DWORD, wt.LPCWSTR, wt.LPCWSTR, wt.LPWSTR, ct.POINTER(wt.DWORD)]
+    buf = ct.create_unicode_buffer(32768)
+    size = wt.DWORD(len(buf))
+    # ASSOCF_IS_PROTOCOL, ASSOCSTR_EXECUTABLE
+    if query(0x1000, 2, "https", "open", buf, ct.byref(size)) != 0:
+        return None
+    path = Path(buf.value)
+    if (
+        not path.is_absolute()
+        or str(path).startswith("\\\\")
+        or path.name.casefold() not in BROWSER.processes
+        or not path.is_file()
+    ):
+        return None
+    return path
 
 
 def resolve(app):
@@ -142,8 +191,44 @@ def resolve(app):
     return None
 
 
+class _Placement(ct.Structure):
+    _fields_ = [
+        ("length", wt.UINT),
+        ("flags", wt.UINT),
+        ("showCmd", wt.UINT),
+        ("min", wt.POINT),
+        ("max", wt.POINT),
+        ("normal", wt.RECT),
+    ]
+
+
+@dataclass(frozen=True)
+class MainCandidate:
+    hwnd: int
+    pid: int
+    cls: str
+    width: int
+    height: int
+
+
+def choose_main(candidates, tray_pids):
+    """A login window can share the same Qt class, caption and exe as the main window."""
+    matches = [
+        item
+        for item in candidates
+        if item.cls == "WeChatMainWndForPC"
+        or (
+            re.fullmatch(r"Qt\d+QWindowIcon", item.cls)
+            and item.pid in tray_pids
+            and item.width >= 540
+            and item.height >= 380
+        )
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
 class Windows:
-    """Identify top-level app windows by executable. Never read their contents."""
+    """Identify top-level app windows using Win32 metadata, not desktop screenshots."""
 
     def __init__(self):
         self.user = user = ct.WinDLL("user32")
@@ -154,6 +239,12 @@ class Windows:
         user.GetForegroundWindow.restype = wt.HWND
         user.GetWindowThreadProcessId.argtypes = [wt.HWND, ct.POINTER(wt.DWORD)]
         user.GetClassNameW.argtypes = [wt.HWND, wt.LPWSTR, ct.c_int]
+        user.GetWindowTextW.argtypes = [wt.HWND, wt.LPWSTR, ct.c_int]
+        user.GetWindowPlacement.argtypes = [wt.HWND, ct.POINTER(_Placement)]
+        user.GetWindow.argtypes = [wt.HWND, wt.UINT]
+        user.GetWindow.restype = wt.HWND
+        user.GetWindowLongW.argtypes = [wt.HWND, ct.c_int]
+        user.IsWindowEnabled.argtypes = [wt.HWND]
         user.ShowWindowAsync.argtypes = [wt.HWND, ct.c_int]
         for fn in (user.GetWindowTextLengthW, user.IsWindowVisible, user.IsIconic, user.SetForegroundWindow):
             fn.argtypes = [wt.HWND]
@@ -162,10 +253,14 @@ class Windows:
         kernel.QueryFullProcessImageNameW.argtypes = [wt.HANDLE, wt.DWORD, wt.LPWSTR, ct.POINTER(wt.DWORD)]
         kernel.CloseHandle.argtypes = [wt.HANDLE]
 
-    def executable(self, hwnd):
+    def pid(self, hwnd):
         pid = wt.DWORD()
         self.user.GetWindowThreadProcessId(hwnd, ct.byref(pid))
-        if not pid.value or pid.value == os.getpid():
+        return pid.value
+
+    def executable(self, hwnd):
+        pid = self.pid(hwnd)
+        if not pid or pid == os.getpid():
             return ""
         handle = self.kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
         if not handle:
@@ -178,6 +273,58 @@ class Windows:
             return Path(buf.value).name.casefold()
         finally:
             self.kernel.CloseHandle(handle)
+
+    def standalone(self, hwnd):
+        # Skip owned dialogs, tool windows, notification surfaces and disabled owners.
+        return (
+            self.user.IsWindowEnabled(hwnd)
+            and not self.user.GetWindow(hwnd, 4)
+            and not self.user.GetWindowLongW(hwnd, -20) & 0x08000080
+        )
+
+    def class_name(self, hwnd):
+        buf = ct.create_unicode_buffer(128)
+        self.user.GetClassNameW(hwnd, buf, len(buf))
+        return buf.value
+
+    def wechat_main(self):
+        candidates, tray_pids = [], set()
+
+        @self.callback
+        def visit(hwnd, _):
+            cls = self.class_name(hwnd)
+            tray = cls.endswith("WxTrayIconMessageWindowClass")
+            if not (tray or cls == "WeChatMainWndForPC" or re.fullmatch(r"Qt\d+QWindowIcon", cls)):
+                return True
+            if self.executable(hwnd) not in WECHAT.processes:
+                return True
+            pid = self.pid(hwnd)
+            if tray:
+                tray_pids.add(pid)
+            elif self.standalone(hwnd):
+                caption = ct.create_unicode_buffer(32)
+                self.user.GetWindowTextW(hwnd, caption, len(caption))
+                if caption.value.casefold() not in ("微信", "wechat", "weixin"):
+                    return True
+                placement = _Placement(length=ct.sizeof(_Placement))
+                if not self.user.GetWindowPlacement(hwnd, ct.byref(placement)):
+                    return True
+                r = placement.normal  # Restored size, even when minimized to the taskbar.
+                dpi = self.user.GetDpiForWindow(wt.HWND(hwnd)) or 96
+                candidates.append(
+                    MainCandidate(
+                        hwnd,
+                        pid,
+                        cls,
+                        round((r.right - r.left) * 96 / dpi),
+                        round((r.bottom - r.top) * 96 / dpi),
+                    )
+                )
+            return True
+
+        if not self.user.EnumWindows(visit, 0):
+            return None
+        return choose_main(candidates, tray_pids)
 
     def matches(self, hwnd, app):
         if not hwnd or not self.user.IsWindowVisible(hwnd) or not self.user.GetWindowTextLengthW(hwnd):
@@ -198,13 +345,16 @@ class Windows:
             return bool(found)
         if exe not in app.processes:
             return False
+        if exe in BROWSER.processes:
+            expected = "MozillaWindowClass" if exe == "firefox.exe" else "Chrome_WidgetWin_1"
+            return self.standalone(hwnd) and self.class_name(hwnd) == expected
         if exe == "explorer.exe":  # Exclude the Windows desktop and taskbar.
-            buf = ct.create_unicode_buffer(128)
-            self.user.GetClassNameW(hwnd, buf, len(buf))
-            return buf.value in ("CabinetWClass", "ExploreWClass")
+            return self.class_name(hwnd) in ("CabinetWClass", "ExploreWClass")
         return True
 
     def find(self, app):
+        if app == WECHAT and (main := self.wechat_main()):
+            return main.hwnd
         found = None
 
         @self.callback
@@ -222,9 +372,6 @@ class Windows:
         if not self.matches(recent.hwnd, recent.app):
             return None
         found = None
-        self.user.GetWindow.argtypes = [wt.HWND, wt.UINT]
-        self.user.GetWindow.restype = wt.HWND
-        self.user.GetWindowLongW.argtypes = [wt.HWND, ct.c_int]
 
         @self.callback
         def visit(hwnd, _):
@@ -232,7 +379,7 @@ class Windows:
             if hwnd == recent.hwnd or not self.matches(hwnd, recent.app):
                 return True
             # Exclude owned dialogs, tool windows and notification surfaces.
-            if self.user.GetWindow(hwnd, 4) or self.user.GetWindowLongW(hwnd, -20) & 0x08000080:
+            if not self.standalone(hwnd):
                 return True
             found = hwnd
             return False
@@ -241,7 +388,7 @@ class Windows:
         return found
 
     def focus(self, hwnd):
-        if self.user.IsIconic(hwnd):
+        if self.user.IsIconic(hwnd) or not self.user.IsWindowVisible(hwnd):
             self.user.ShowWindowAsync(hwnd, 9)  # SW_RESTORE
         self.user.SetForegroundWindow(hwnd)
 
@@ -270,17 +417,35 @@ def switch_other(recent, cancelled):
 
 def run(command, cancelled):
     """Run off the Qt thread. A successful launch request alone never counts as confirmation."""
-    app, switch_only = command
+    app, mode = command
     windows = Windows()
-    hwnd = windows.find(app)
+    target = None
+    if app == BROWSER:
+        target = browser_target()
+        if not target:
+            return "browser_missing"
+        # Bind both activation and confirmation to this user's actual default.
+        app = App(BROWSER.names, (target.name.casefold(),))
+    main = None
+    if mode == Mode.MAIN:
+        main = windows.wechat_main() if app == WECHAT else None
+        if (
+            not main
+            or windows.pid(main.hwnd) != main.pid
+            or windows.executable(main.hwnd) not in app.processes
+        ):
+            return "no_main"
+        hwnd = main.hwnd
+    else:
+        hwnd = windows.find(app)
     if cancelled.is_set():
         return "stopped"
     if hwnd:
         windows.focus(hwnd)
-    elif switch_only:
+    elif mode:
         return "not_running"
     else:
-        target = resolve(app)
+        target = str(target) if target else resolve(app)
         if not target:
             return "missing"
         if cancelled.is_set():
@@ -288,7 +453,10 @@ def run(command, cancelled):
         os.startfile(target)
     end = time.monotonic() + (0.8 if hwnd else 3.0)
     while not cancelled.is_set():
-        if windows.in_front(app):
+        if windows.in_front(app) and (
+            not main
+            or (windows.user.GetForegroundWindow() == main.hwnd and windows.pid(main.hwnd) == main.pid)
+        ):
             return "done"
         if time.monotonic() >= end:
             return "unconfirmed"

@@ -36,7 +36,7 @@ from ..audio.vad import StreamingVAD, make_vad
 from ..config import AppConfig
 from ..context.history_store import HistoryStore, frame_retention_from_config, parse_recall_directive
 from ..context.memory import SharedKVCacheMemory32K
-from ..llm.client import DualModeLLM, UnifiedDualModeLLM
+from ..llm.client import DualModeLLM, ModelResponseError, UnifiedDualModeLLM
 from ..types import ActionCommand, ActionResult, EngineEvent, ReflectionDecision, ScreenFrame, format_ts
 from .prompts import build_system_prompt
 from .quick_plan import QUICK_SYSTEM, QuickParser, suitable
@@ -1021,6 +1021,7 @@ class SkyDiveRuntime:
     ) -> dict[str, Any]:
         # Short utterances often reach final ASR without an intermediate partial.
         # Use the same clear grammar without needing a frame or model request.
+        task_started = time.monotonic()
         instant_clear = None if proactive_watch or early_partial else match_instant_clear(goal)
         if not instant_clear and not self._server_len_checked:
             self._server_len_checked = True
@@ -1109,11 +1110,13 @@ class SkyDiveRuntime:
         if (
             track_wait and source == "text" and not _NEEDS_EARLIER_VIEWS.search(goal)
             and self._pull_after_wait is not None and self._pull_after_wait()
-            and getattr(self.llm, "_is_deepseek_official", lambda: False)()
+            and (self.guarded_navigation or getattr(self.llm, "_is_deepseek_official", lambda: False)())
             and not getattr(self.llm, "_dedup_enabled", False)
         ):
             recent_visual_turns = 2
         waiting_since: float | None = None
+        inputs_completed = 0
+        tools_ran = False
         action_succeeded = action_failed = False
         after_transition = False
         quick_plan = (
@@ -1376,7 +1379,7 @@ class SkyDiveRuntime:
                 nav_outcome = None
 
                 async def executor_worker() -> None:
-                    nonlocal settled_frame, next_capture, action_finished, nav_outcome
+                    nonlocal settled_frame, next_capture, action_finished, nav_outcome, inputs_completed
                     while True:
                         cmd = await cmd_queue.get()
                         if cmd is None:
@@ -1467,6 +1470,10 @@ class SkyDiveRuntime:
                                 step_results.append(res)
                             continue
                         step_results.append(res)
+                        if res.ok and not res.error and cmd.verb not in (
+                            "say", "done", "noop", "wait", "escalate", *_OVERLAY_VERBS,
+                        ):
+                            inputs_completed += 1
                         if (
                             track_wait and source == "text" and not stream_finished
                             and len(step_results) == 1 and res.ok and not res.error
@@ -1526,7 +1533,7 @@ class SkyDiveRuntime:
                         cause = "action failed (" + type(exc).__name__ + ")"
                     partial_reply = "\n".join([*executed_lines, "# " + cause])
                     if not executed_lines:
-                        partial_reply += " before any action executed"
+                        partial_reply += " before any action in this step"
                     self.history.log_actions(step, partial_reply, step_results, ttft_ms=self.llm.last_ttft_ms)
                     if not ephemeral_probe or executed_lines:
                         if ephemeral_probe:
@@ -1983,6 +1990,7 @@ class SkyDiveRuntime:
                                 cwd=self.history.session_dir,
                                 timeout_s=self.cfg.agent.slow_bash_timeout_s,
                             )
+                            tools_ran |= not bash_res.blocked
                             self.history.log_bash(
                                 bash_res.command,
                                 exit_code=bash_res.exit_code,
@@ -2124,11 +2132,28 @@ class SkyDiveRuntime:
         except Exception as exc:
             details: dict[str, Any] = {}
             if track_wait:
-                details["failure"] = "timeout" if isinstance(exc, (TimeoutError, httpx.TimeoutException)) else "error"
+                now = time.monotonic()
+                timed_out = isinstance(exc, (TimeoutError, httpx.TimeoutException))
+                details.update(
+                    failure="timeout" if timed_out else "error",
+                    failure_step=step, total_s=round(now - task_started, 2),
+                    inputs_completed=inputs_completed, tools_ran=tools_ran,
+                )
+                if isinstance(exc, ModelResponseError):
+                    details["failure_cause"] = exc.cause
+                    if exc.status:
+                        details["provider_status"] = exc.status
+                elif isinstance(exc, httpx.HTTPError) and not timed_out:
+                    details["failure_cause"] = "network"
+                elif isinstance(exc, RuntimeError) and str(exc) == "Model returned no action content":
+                    details["failure_cause"] = "empty"
                 # After even one partial command, replaying the goal may repeat desktop input.
-                details["retryable"] = source == "text" and step == 1 and waiting_since is not None
+                details["retryable"] = (
+                    source == "text" and step == 1 and waiting_since is not None
+                    and not inputs_completed and not tools_ran
+                )
                 if waiting_since is not None:
-                    details["wait_s"] = round(time.monotonic() - waiting_since, 2)
+                    details["wait_s"] = round(now - waiting_since, 2)
             await self._emit("error", message=str(exc) or type(exc).__name__, goal=goal, step=step, **details)
             if acted_any:
                 await self._emit("task.completed", status="error", goal=goal, total_steps=step)

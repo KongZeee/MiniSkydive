@@ -61,7 +61,7 @@ class Model:
         self.reviews = []
 
     def _is_deepseek_official(self):
-        return self.scenario != "proxy"
+        return self.scenario not in ("proxy", "guarded_proxy", "dedup")
 
     async def stream_fast_action(self, messages):
         self.prompts.append(messages)
@@ -97,6 +97,7 @@ async def simulate(tmp_path, scenario):
     cfg.agent.auto_capture_screen = False
     executor = DryRunExecutor()
     model = Model(scenario)
+    model._dedup_enabled = scenario == "dedup"
     requests = []
     closed = asyncio.Event()
 
@@ -125,6 +126,7 @@ async def simulate(tmp_path, scenario):
         pull_after_wait=lambda: scenario != "live",
     )
     rt.track_action_wait = scenario != "other"
+    rt.guarded_navigation = scenario in ("guarded_proxy", "dedup")
     for i in range(1, 5):
         rt.memory.append_user("old", frame=frame(i))
         rt.memory.append_assistant("ok")
@@ -161,7 +163,7 @@ def test_discard_invalid_or_superseded_capture(tmp_path, scenario):
     assert requests[1][1] == (["click", "press"] if scenario == "second" else ["click"])
 
 
-@pytest.mark.parametrize("scenario", ["other", "compare", "voice", "live", "proxy"])
+@pytest.mark.parametrize("scenario", ["other", "compare", "voice", "live", "proxy", "dedup"])
 def test_unlimited_visual_context(tmp_path, scenario):
     model, _ = asyncio.run(simulate(tmp_path, scenario))
     assert all(len(images(m)) >= 5 for m in [*model.prompts, *model.reviews])
@@ -171,6 +173,11 @@ def test_recall_reenables_full_context(tmp_path):
     model, _ = asyncio.run(simulate(tmp_path, "recall"))
     assert len(images(model.reviews[0])) == 2
     assert len(images(model.reviews[1])) >= 5
+
+
+def test_guarded_proxy_uses_recent_images_for_ordinary_typed_requests(tmp_path):
+    model, _ = asyncio.run(simulate(tmp_path, "guarded_proxy"))
+    assert [len(images(m)) for m in [*model.prompts, *model.reviews]] == [2, 2, 2]
 
 
 def test_stop_cleans_up_inflight_capture(tmp_path):

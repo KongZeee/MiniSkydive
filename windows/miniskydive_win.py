@@ -1947,7 +1947,8 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
             cfg_payload["url"] = _clean_ascii_field(str(saved["url"]))
         if saved.get("model"):
             cfg_payload["model"] = _clean_ascii_field(str(saved["model"]))
-        if saved.get("token"):
+        if saved.get("token") or (saved.get("quick_profile_id") and saved.get("token") == ""):
+            # An explicitly keyless connection must suppress any previous or environment credential.
             cfg_payload["token"] = _clean_ascii_field(str(saved["token"]))
         if "virtual_cursor" in saved:
             cfg_payload["virtual_cursor"] = bool(saved["virtual_cursor"])
