@@ -1,6 +1,8 @@
 """Turn safe task metadata into the same explanation in the popup and history."""
 
 _ERRORS = {
+    "output_limit": ("模型拒绝输出长度参数，请核对接口和模型", "Check the endpoint and model. Output limit rejected."),
+    "sampling": ("模型拒绝采样参数，请检查温度设置", "Sampling parameters rejected. Check temperature."),
     "reasoning": ("模型不支持所选思考强度，请切换为自动或其他档位", "Unsupported reasoning setting. Choose Auto or another level."),
     "stream": ("模型响应中断", "Model stream interrupted"),
     "http": ("模型接口返回错误", "Model request failed"),

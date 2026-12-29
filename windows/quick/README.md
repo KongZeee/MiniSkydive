@@ -60,6 +60,20 @@ Office 文件保存在系统「文档」下的 MiniSkydive 文件夹。每次创
 
 在「模型连接」中选档位，再点「保存并应用」。每个配置单独保存。旧配置和新建配置默认使用「自动」。改档位不会清空配置的历史，也不需要重新填写原地址的密钥。切换前请停止当前任务并暂停语音。
 
+#### OpenAI 官方图片和文字模型
+
+在「模型连接」选择「HTTP VLM」，点「OpenAI · Terra」。首次使用会新建独立配置，自动填写 `https://api.openai.com/v1` 和 `gpt-6.1-terra`。有同名模型的官方配置时会先选中该配置。确认后点「保存并应用」才会切换。用于桌面识图的 Terra 走 HTTP，实时语音另选「OpenAI Realtime」。
+
+可以直接填写 API 密钥。留空时优先保留所选配置的已存密钥。官方 HTTP 地址还可以读取 `OPENAI_API_KEY`，优先使用进程变量，其次读取 Windows 当前用户环境变量。Quick 不会把环境变量里的密钥写入模型配置。
+
+Terra 使用标准地址时走 Responses，关闭响应存储请求。自动档对动作和简短读屏使用 none，对复杂复核使用 low。Minimal 会映射到 Low。需要指定 Chat Completions 时也可以填写官方完整路径 `https://api.openai.com/v1/chat/completions`。参见 [Terra 模型说明](https://developers.openai.com/api/docs/models/gpt-6.1-terra) 和 [Chat Completions 参数](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create/)。
+
+#### 响应慢和指令未识别
+
+拉取模型列表成功只说明模型目录可访问。模型推理、读图和流式回复仍可能等待或超时。部分兼容服务会在正式回复前发送一个零宽空格。Quick 会跳过回复开头的空白和零宽前缀，以第一个实际内容计算首字延迟，保留填写内容里的原字符。
+
+#### 档位说明
+
 | 选项 | 效果 |
 |---|---|
 | 自动 | 保留原有动作、读屏和复核策略 |

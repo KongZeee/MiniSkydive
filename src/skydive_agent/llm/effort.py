@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 from urllib.parse import urlsplit
 
+from . import openai_http
+
 EFFORTS = ("auto", "none", "minimal", "low", "medium", "high", "xhigh", "max")
 _BUDGET = {"minimal": 512, "low": 1024, "medium": 2048, "high": 4096, "xhigh": 8192, "max": 16384}
 _DEEPSEEK = {"minimal": "low", "low": "low", "medium": "high", "high": "high", "xhigh": "high", "max": "max"}
@@ -42,6 +44,11 @@ def describe(dialect, url, model, choice, zh):
     kind = family(dialect, url, model)
     if kind == "live":
         return t("实时语音由服务端控制思考模式。", "The realtime provider controls reasoning.")
+    if openai_http.official(url) and openai_http.terra(model):
+        if choice == "auto":
+            return t("Terra 快速操作不思考，复杂复核用 Low。", "Terra uses None for actions and Low for reflection.")
+        if choice == "minimal":
+            return t("Terra 不支持 Minimal，将使用 Low。", "Terra uses Low in place of Minimal.")
     if choice == "auto":
         return t(
             "沿用原策略，优先快速操作，必要时再复核。", "Use the original fast action and verification settings."
@@ -74,7 +81,9 @@ def apply(payload, cfg, *, read_only=False):
     """Use one explicit policy on actions, observations and reflection, including every retry."""
     choice = parse(getattr(cfg, "reasoning_effort", "auto"))
     if choice == "auto":
-        return payload
+        return openai_http.prepare(payload, cfg, read_only=read_only)
+    if choice == "minimal" and openai_http.official(cfg.base_url) and openai_http.terra(cfg.model):
+        choice = "low"
     kind = family(cfg.dialect, cfg.base_url, cfg.model)
     if kind == "live":
         return payload
@@ -103,7 +112,7 @@ def apply(payload, cfg, *, read_only=False):
         if kind == "openai" or cfg.model.lower().split("/")[-1].startswith(("gpt-5", "o1", "o3", "o4")):
             payload.pop("temperature", None)
             payload["max_completion_tokens"] = payload.pop("max_tokens")
-    return payload
+    return openai_http.prepare(payload, cfg, read_only=read_only)
 
 
 def rejected(cfg, status, body):

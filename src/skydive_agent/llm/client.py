@@ -25,6 +25,16 @@ import httpx
 
 from ..config import LLMConfig, sanitize_api_token, sanitize_ascii_field
 from . import effort as effort_settings
+from . import openai_http
+
+
+# Some relays send U+200B as a separate, early content delta. Ignore only
+# response-leading padding, never characters inside a command or quoted value.
+_LEADING_PAD = " \t\r\n\u200b\ufeff"
+
+
+def _clean_reply(value: str | None) -> str:
+    return (value or "").strip().lstrip(_LEADING_PAD)
 
 
 async def _finish_sse(lines: AsyncIterator[str]) -> None:
@@ -54,6 +64,8 @@ class ModelResponseError(RuntimeError):
             "invalid_api_key": "auth", "authentication_error": "auth",
             "server_error": "server", "overloaded_error": "server",
             "unsupported_reasoning_effort": "reasoning",
+            "unsupported_output_limit": "output_limit",
+            "unsupported_sampling": "sampling",
         }
         if isinstance(error, dict):
             for field in ("code", "type", "status"):
@@ -66,6 +78,24 @@ class ModelResponseError(RuntimeError):
                         self.status = int(code)
         label = f"HTTP {status}" if status else "stream error"
         super().__init__(f"{stage} LLM {label} ({self.cause}, {self.status or 'unknown'})")
+
+
+def _provider_error(stage: str, status: int, body: str) -> ModelResponseError:
+    """Expose a known cause but never copy server text or untrusted parameter names into logs."""
+    try:
+        data = json.loads(body)
+    except (ValueError, RecursionError):
+        data = None
+    error = data.get("error") if isinstance(data, dict) else None
+    if isinstance(error, dict) and status in (400, 422):
+        param = error.get("param")
+        if param in ("max_tokens", "max_output_tokens", "max_completion_tokens"):
+            error = {"code": "unsupported_output_limit"}
+        elif param in ("temperature", "top_p", "logprobs"):
+            error = {"code": "unsupported_sampling"}
+        elif param in ("reasoning.effort", "reasoning_effort"):
+            error = {"code": "unsupported_reasoning_effort"}
+    return ModelResponseError(stage, status=status, error=error)
 
 
 def _is_temperature_rejection(status_code: int, body: str) -> bool:
@@ -190,6 +220,10 @@ class UnifiedDualModeLLM:
         fb_url = self.cfg.fallback_base_url.strip().rstrip("/")
         if not fb_url.endswith("/v1"):
             fb_url = f"{fb_url}/v1"
+        if openai_http.endpoint(self.cfg) and not openai_http.official(fb_url):
+            # An unrelated fallback must supply its own credentials.
+            self.cfg.api_key_value = ""
+            self.cfg.api_key_cleared = True
         self.cfg.base_url = fb_url
         if self.cfg.fallback_model:
             self.cfg.model = self.cfg.fallback_model.strip()
@@ -221,7 +255,7 @@ class UnifiedDualModeLLM:
         return True
 
     async def _ensure_dedup_probe(self) -> bool:
-        if self._is_deepseek_official():
+        if self._is_deepseek_official() or openai_http.endpoint(self.cfg):
             # The custom image-dedup proxy endpoint does not exist on the public API.
             self._dedup_enabled = False
             return False
@@ -292,8 +326,10 @@ class UnifiedDualModeLLM:
         return headers
 
     def _endpoint(self) -> str:
+        if endpoint := openai_http.endpoint(self.cfg):
+            return endpoint
         base = sanitize_ascii_field(self.cfg.base_url).rstrip("/")
-        return f"{base}/chat/completions"
+        return base if base.endswith("/chat/completions") else f"{base}/chat/completions"
 
     def _supports_template_kwargs(self) -> bool:
         d = (self.cfg.dialect or "").strip().lower()
@@ -382,6 +418,47 @@ class UnifiedDualModeLLM:
         """Only the opted-in Windows action loop may request the extra provider hint."""
         return self.stream_fast_action(messages, quick=True)
 
+    async def _responses_text(self, lines: AsyncIterator[str]) -> AsyncIterator[str]:
+        """Stream text through the usual line guards, never flush a truncated final line."""
+        emitted = False
+        async for line in lines:
+            if not line.startswith("data:"):
+                continue
+            raw = line[5:].strip()
+            if not raw:
+                continue
+            try:
+                event = json.loads(raw)
+            except ValueError:
+                raise ModelResponseError("Invalid Responses stream") from None
+            if not isinstance(event, dict):
+                raise ModelResponseError("Invalid Responses event")
+            kind = event.get("type")
+            response = event.get("response") or {}
+            if kind in ("response.failed", "response.incomplete", "error", "response.refusal.delta"):
+                raise ModelResponseError("Fast action", error=response.get("error") or event.get("error") or event)
+            if kind == "response.completed":
+                if response.get("status") != "completed" or response.get("error"):
+                    raise ModelResponseError("Fast action", error=response.get("error"))
+                self.last_usage = openai_http.usage(response)
+                if not emitted:
+                    content = _clean_reply(openai_http.output(response))
+                    if not content:
+                        raise ModelResponseError("Missing response text")
+                    yield content
+                await _finish_sse(lines)
+                return
+            if kind == "response.output_text.delta":
+                text = event.get("delta")
+                if not isinstance(text, str):
+                    raise ModelResponseError("Invalid Responses delta")
+                if not emitted:
+                    text = text.lstrip(_LEADING_PAD)
+                if text:
+                    emitted = True
+                    yield text
+        raise ModelResponseError("Incomplete Responses stream")
+
     async def stream_fast_action(self, messages: list[dict[str, Any]], *, quick: bool = False) -> AsyncIterator[str]:
         await self._ensure_dedup_probe()
         self.last_usage = {}
@@ -432,9 +509,16 @@ class UnifiedDualModeLLM:
                         if "temperature" in payload and _is_temperature_rejection(resp.status_code, body):
                             self._omit_temperature = True
                             continue
-                        raise ModelResponseError("Fast action", status=resp.status_code)
+                        raise _provider_error("Fast action", resp.status_code, body)
                     self._uploaded_img_keys.update(newly_sent)
                     lines = resp.aiter_lines()
+                    if "input" in payload:
+                        async for content in self._responses_text(lines):
+                            if not yielded_any:
+                                self.last_ttft_ms = (time.perf_counter() - t0) * 1000.0
+                            yielded_any = True
+                            yield content
+                        break
                     async for line in lines:
                         if not line or not line.startswith("data:"):
                             continue
@@ -456,6 +540,8 @@ class UnifiedDualModeLLM:
                             continue
                         delta = choices[0].get("delta") or {}
                         content = delta.get("content")
+                        if not yielded_any and isinstance(content, str):
+                            content = content.lstrip(_LEADING_PAD)
                         if content:
                             if self.last_ttft_ms is None:
                                 self.last_ttft_ms = (time.perf_counter() - t0) * 1000.0
@@ -522,13 +608,19 @@ class UnifiedDualModeLLM:
         assert resp is not None
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         if resp.status_code >= 400:
-            raise ModelResponseError("Reflection", status=resp.status_code)
+            raise _provider_error("Reflection", resp.status_code, resp.text[:2048])
         data = resp.json()
+        if "input" in payload:
+            content = _clean_reply(openai_http.output(data))
+            if not content:
+                raise ModelResponseError("Incomplete observation", error=data.get("error"))
+            self.last_usage = openai_http.usage(data)
+            return LLMCallResult(content=content, elapsed_ms=elapsed_ms, usage=self.last_usage)
         usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
         self.last_usage = usage
         choices = data.get("choices") or []
         msg = choices[0].get("message") if choices else {}
-        content = (msg.get("content") or "").strip() if isinstance(msg, dict) else ""
+        content = _clean_reply(msg.get("content")) if isinstance(msg, dict) else ""
         reasoning = (msg.get("reasoning_content") or msg.get("reasoning") or "").strip() if isinstance(msg, dict) else ""
         if read_only and (not content or choices[0].get("finish_reason") not in (None, "stop")):
             raise ValueError("incomplete screen observation")
@@ -550,7 +642,7 @@ class UnifiedDualModeLLM:
             if r2.status_code < 400:
                 c2 = r2.json().get("choices") or []
                 m2 = c2[0].get("message") if c2 else {}
-                content = (m2.get("content") or "").strip() if isinstance(m2, dict) else ""
+                content = _clean_reply(m2.get("content")) if isinstance(m2, dict) else ""
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return LLMCallResult(
             content=content,
@@ -568,7 +660,7 @@ class UnifiedDualModeLLM:
         """
         import asyncio
 
-        if self._is_deepseek_official():
+        if self._is_deepseek_official() or openai_http.endpoint(self.cfg):
             return 0.0  # long uncached prompts are already fast there; two extra full-context requests only add cost
         await self._ensure_dedup_probe()
         req_msgs = list(messages)
@@ -599,7 +691,7 @@ class UnifiedDualModeLLM:
 
     async def detect_max_model_len(self) -> int | None:
         """Query OpenAI-compatible `/v1/models` to read deployed server `max_model_len` (best-effort)."""
-        if self._is_deepseek_official():
+        if self._is_deepseek_official() or openai_http.endpoint(self.cfg):
             # DeepSeek exposes context_window, not the vLLM extension read below.
             # Keep the configured budget without an extra round trip on the first turn.
             return None

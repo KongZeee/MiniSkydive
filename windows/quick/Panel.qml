@@ -41,6 +41,23 @@ Window {
         notice=profile && profile.id!==activeProfile.id?t("保存后切换到选中的配置","Save to switch profiles."):""
         if(!profile)profileName.forceActiveFocus()
     }
+    function chooseTerra(){
+        let url="https://api.openai.com/v1"
+        let model="gpt-6.1-terra"
+        let saved=connectionsList.find(function(p){
+            return p.dialect==="deepseek" && p.model===model && [url,url+"/",url+"/responses"].indexOf(p.url)>=0
+        })
+        if(saved){loadProfile(saved);return}
+        // Keep the current profile intact, even if the user clicks Save immediately.
+        let label="OpenAI Terra", n=1
+        while(connectionsList.some(function(p){return p.name.toLowerCase()===label.toLowerCase()}))
+            label="OpenAI Terra "+(++n)
+        loadProfile(null)
+        profileName.text=label
+        endpoint.text=url
+        modelName.text=model
+        credential.forceActiveFocus()
+    }
     function saveError(code){
         switch(code){
         case "key":return t("地址已变更，请重新填写密钥","Endpoint changed. Re-enter the key.")
@@ -548,6 +565,13 @@ Window {
                         Layout.fillWidth:true
                         Head{text:panel.t("接口地址","Endpoint")}
                         AbstractButton {
+                            objectName:"openaiTerra";visible:protocol.selected===0
+                            implicitWidth:contentItem.implicitWidth+15;implicitHeight:23
+                            contentItem:Txt {text:"OpenAI · Terra";font.pixelSize:12;color:panel.accent}
+                            HoverHandler{cursorShape:Qt.PointingHandCursor}
+                            onClicked:panel.chooseTerra()
+                        }
+                        AbstractButton {
                             visible:protocol.selected===0
                             implicitWidth:contentItem.implicitWidth;implicitHeight:23
                             contentItem:Txt {text:panel.t("填入 DeepSeek 地址","DeepSeek endpoint");font.pixelSize:12;color:panel.accent}
@@ -596,7 +620,11 @@ Window {
                     Head{text:panel.t("API 密钥","API key")}
                     Field {
                         id:credential;objectName:"secret";echoMode:TextInput.Password
-                        placeholderText:panel.selectedProfile.hasKey && endpoint.text.trim()===panel.selectedProfile.url?panel.t("已保存 · 留空保留","Saved · leave blank to keep"):panel.t("使用本地模型时可留空","Optional for local inference")
+                        placeholderText:panel.selectedProfile.hasKey && endpoint.text.trim()===panel.selectedProfile.url?
+                            panel.t("已保存 · 留空保留","Saved · leave blank to keep"):
+                            (protocol.selected===0 && /^https:\/\/api\.openai\.com\/v1(\/responses|\/chat\/completions)?\/?$/.test(endpoint.text.trim())?
+                             panel.t("填写密钥，或留空读取 OPENAI_API_KEY","Enter a key or leave blank for OPENAI_API_KEY"):
+                             panel.t("使用本地模型时可留空","Optional for local inference"))
                         onTextEdited:{panel.resetCatalog();panel.notice=""}
                     }
                     Foot {text:panel.t("云端推理会发送屏幕画面和指令，可能产生费用。拉取列表只查询模型。","Cloud inference sends screen images and instructions and may incur fees. Fetch only requests model names.")}

@@ -11,6 +11,14 @@ from typing import Any
 
 _UNICODE_DASH_RE = re.compile(r"[\u2010-\u2015\u2212\ufe58\ufe63\uff0d]")
 _NON_VISIBLE_ASCII_RE = re.compile(r"[^\x21-\x7e]+")
+_OPENAI_HTTP = re.compile(
+    r"https://api\.openai\.com(?::443)?(?:/v1(?:/chat/completions|/responses)?)?/?", re.ASCII | re.IGNORECASE
+)
+
+
+def openai_http_url(value: str) -> bool:
+    """A vendor environment credential is not a default key for arbitrary compatible hosts."""
+    return isinstance(value, str) and bool(_OPENAI_HTTP.fullmatch(value))
 
 
 def sanitize_ascii_field(raw: str | None) -> str:
@@ -87,7 +95,10 @@ class LLMConfig:
             "SKYDIVE_LLM_API_KEY",
             "SKYDIVE_API_TOKEN",
             "SKYDIVE_DS_LLM_API_KEY",
-            "OPENAI_API_KEY",
+            "OPENAI_API_KEY" if openai_http_url(self.base_url) or (
+                self.dialect == "openai_realtime"
+                and self.base_url.rstrip("/") == "wss://api.openai.com/v1/realtime"
+            ) else "",
         ):
             if env_name and (val := os.environ.get(env_name)):
                 if cleaned := sanitize_api_token(val):
@@ -181,7 +192,8 @@ class TTSConfig:
             cleaned = sanitize_api_token(self.api_key_value)
             if cleaned:
                 return cleaned
-        for env_name in (self.api_key_env, "SKYDIVE_TTS_API_KEY", "SKYDIVE_TTS_TOKEN", "OPENAI_API_KEY"):
+        official = self.endpoint.rstrip("/") in ("https://api.openai.com/v1", "https://api.openai.com/v1/audio/speech")
+        for env_name in (self.api_key_env, "SKYDIVE_TTS_API_KEY", "SKYDIVE_TTS_TOKEN", "OPENAI_API_KEY" if official else ""):
             if env_name and (val := os.environ.get(env_name)):
                 if cleaned := sanitize_api_token(val):
                     return cleaned
@@ -303,7 +315,6 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         os.environ.get("SKYDIVE_LLM_API_KEY")
         or os.environ.get("SKYDIVE_API_TOKEN")
         or os.environ.get("SKYDIVE_DS_LLM_API_KEY")
-        or os.environ.get("OPENAI_API_KEY")
     ):
         cfg.llm.api_key_value = v
     if v := (os.environ.get("SKYDIVE_FALLBACK_API_BASE_URL") or os.environ.get("SKYDIVE_FALLBACK_LLM_BASE_URL")):

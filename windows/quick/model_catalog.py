@@ -9,6 +9,8 @@ from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
+from skydive_agent.llm import openai_http
+
 MAX_BYTES = 4 * 1024 * 1024
 MAX_MODELS = 5000
 DEADLINE = 10.0
@@ -48,6 +50,8 @@ def models_url(url: str, dialect: str) -> str:
     parts = _address(url)
     path = parts.path
     if dialect in {"deepseek", "qwen4"} and parts.scheme in {"https", "http"}:
+        if openai_http.official(url):
+            return openai_http.ROOT + "/models"
         path = path.removesuffix("/chat/completions")
     elif dialect == "openai_realtime" and parts.scheme in {"wss", "ws"}:
         path = path.removesuffix("/realtime")

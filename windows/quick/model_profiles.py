@@ -2,10 +2,12 @@
 
 import base64
 import ctypes as ct
+import os
 import uuid
 from ctypes import wintypes as wt
 from urllib.parse import urlsplit
 
+from skydive_agent.config import openai_http_url
 from skydive_agent.llm.effort import EFFORTS, parse
 
 if __package__:
@@ -143,11 +145,32 @@ def _find(items, profile_id):
     raise ValueError("profile")
 
 
+def _user_openai_key():
+    """An already-running Windows shell can predate a newly set per-user variable."""
+    if os.name != "nt":
+        return ""
+    import winreg
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as variables:
+            value, kind = winreg.QueryValueEx(variables, "OPENAI_API_KEY")
+        return value.strip() if kind == winreg.REG_SZ and isinstance(value, str) else ""
+    except OSError:
+        return ""
+
+
+def environment_key(url, dialect):
+    if dialect not in ("deepseek", "openai") or not openai_http_url(url):
+        return ""
+    return os.environ.get("OPENAI_API_KEY", "").strip() or _user_openai_key()
+
+
 def lookup_key(state, llm, profile_id, url, dialect):
     item = _find(_profiles(state, llm), profile_id)
     if not item:
-        return ""
-    return model_catalog.saved_key(url, dialect, item["url"], item["dialect"], _key(item, llm))
+        return environment_key(url, dialect)
+    key = model_catalog.saved_key(url, dialect, item["url"], item["dialect"], _key(item, llm))
+    return key or environment_key(url, dialect)
 
 
 def protect_active(state, llm):
@@ -162,6 +185,8 @@ def backend_settings(state, llm):
     """Only the local backend needs the decrypted credential. Do not mutate saved state."""
     if state.get("quick_protected_key"):
         return {**state, "token": _key(_profiles(state, llm)[0], llm)}
+    if not state.get("token") and (key := environment_key(state.get("url", ""), state.get("dialect", ""))):
+        return {**state, "token": key}
     return state
 
 
