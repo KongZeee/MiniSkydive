@@ -338,6 +338,21 @@ class _SkydiveWireExecutor:
         t0 = time.perf_counter()
         verb = cmd.verb.lower()
 
+        if verb == "nav":
+            if not self._session.runtime.guarded_navigation or not self._session._should_pull_after_wait():
+                return ActionResult(command=cmd, ok=False, error="nav_disabled")
+            cmd_id = self._session.next_cmd_id()
+            item = {
+                "cmd_id": cmd_id, "line": cmd.raw, "frame_seq": self._session.latest_app_seq,
+                "mode": self._session.mode,
+            }
+            ack = await self._session.request_cmd(cmd_id, item, timeout=4.0)
+            ok = bool(ack and ack.get("ok") is True)
+            return ActionResult(
+                command=cmd, ok=ok, error=None if ok else ((ack or {}).get("error") or "nav_unverified"),
+                elapsed_ms=(time.perf_counter() - t0) * 1000,
+            )
+
         if verb in ("noop", "escalate"):
             return ActionResult(command=cmd, ok=True, elapsed_ms=0.0, simulated=(self._session.mode == "dry-run"))
 
@@ -1433,6 +1448,7 @@ class SkydiveAppSession:
             if isinstance(caps, list):
                 self.client_capabilities = {str(c) for c in caps if isinstance(c, str)}
             self.runtime.track_action_wait = "action_wait" in self.client_capabilities
+            self.runtime.guarded_navigation = "guarded_navigation" in self.client_capabilities
             self.runtime.reflector.response_timeout_s = (
                 self.runtime.cfg.llm.timeout_s if self.runtime.track_action_wait else None
             )
@@ -1576,6 +1592,9 @@ class SkydiveAppSession:
         if etype == "input.text.append":
             text = str(d.get("text") or "").strip()
             if text:
+                self.runtime.guarded_navigation = (
+                    "guarded_navigation" in self.client_capabilities and d.get("guarded_navigation") is True
+                )
                 await self._start_task(text, source="text")
             return
 

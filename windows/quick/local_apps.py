@@ -6,7 +6,13 @@ import re
 import time
 from ctypes import wintypes as wt
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
+
+if __package__:
+    from . import aliases
+else:
+    import aliases
 
 
 @dataclass(frozen=True)
@@ -17,7 +23,7 @@ class App:
 
 
 APPS = (
-    App(("微信", "WeChat", "Weixin"), ("weixin.exe", "wechat.exe")),
+    App(("微信", "WeChat", "Weixin", "WX"), ("weixin.exe", "wechat.exe")),
     App(("飞书", "Feishu", "Lark"), ("feishu.exe", "lark.exe")),
     App(("QQ", "腾讯QQ"), ("qq.exe",)),
     App(("钉钉", "DingTalk"), ("dingtalk.exe", "dingtalklauncher.exe")),
@@ -35,10 +41,64 @@ APPS = (
     ),
 )
 _BY_NAME = {name.casefold(): app for app in APPS for name in app.names}
+
+
+@lru_cache(maxsize=1)
+def app_spellings():
+    """Only cache the built-in app names. Never cache user input or window titles."""
+    names = {}
+    for app in APPS:
+        for spelling in aliases.spellings(app.names[0]):
+            if spelling.isascii() and spelling.isalnum() and len(spelling) >= 2:
+                names.setdefault(spelling, set()).add(app)
+    return {name: next(iter(apps)) for name, apps in names.items() if len(apps) == 1}
+
+
+def by_name(text):
+    name = text.casefold()
+    if name in _BY_NAME:
+        return _BY_NAME[name]
+    if name.isascii() and name.isalnum() and 2 <= len(name) <= 32:
+        return app_spellings().get(name)
+    return None
+
+
 _COMMAND = re.compile(
     r"(?:(?:请)?(?:帮我)?(打开|启动|切换到|切到)\s*|(?:please\s+)?(open|launch|switch to)\s+)([^\r\n]+?)\s*[。.!！]?",
     re.IGNORECASE,
 )
+_OTHER_WINDOW = re.compile(
+    r"(?:请)?(?:帮我)?(?:打开|切换到|切到|换到|换成|换|是|我要|要)?\s*"
+    r"(?:(?P<app>[^，。！？\n]{1,24}?)的?)?(?:另一个|另外一个|下一个)窗口的?[。！!]?"
+)
+
+
+@dataclass(frozen=True)
+class RecentWindow:
+    app: App
+    hwnd: int
+    when: float
+
+
+def remember(app):
+    try:
+        windows = Windows()
+        hwnd = windows.user.GetForegroundWindow()
+        return RecentWindow(app, hwnd, time.monotonic()) if windows.matches(hwnd, app) else None
+    except OSError:
+        return None
+
+
+def other_window(text, recent):
+    """Only resolve a relative request against a just-confirmed local window."""
+    if not recent or time.monotonic() - recent.when > 120:
+        return None
+    match = _OTHER_WINDOW.fullmatch(text.strip())
+    if not match:
+        return None
+    if match["app"] and by_name(match["app"]) != recent.app:
+        return None
+    return recent
 
 
 def match(text):
@@ -46,7 +106,7 @@ def match(text):
     m = _COMMAND.fullmatch(text.strip())
     if not m:
         return None
-    app = _BY_NAME.get(m[3].casefold())
+    app = by_name(m[3])
     if not app:
         return None
     return app, (m[1] or m[2]).casefold() in ("切换到", "切到", "switch to")
@@ -158,6 +218,28 @@ class Windows:
         self.user.EnumWindows(visit, 0)
         return found
 
+    def alternative(self, recent):
+        if not self.matches(recent.hwnd, recent.app):
+            return None
+        found = None
+        self.user.GetWindow.argtypes = [wt.HWND, wt.UINT]
+        self.user.GetWindow.restype = wt.HWND
+        self.user.GetWindowLongW.argtypes = [wt.HWND, ct.c_int]
+
+        @self.callback
+        def visit(hwnd, _):
+            nonlocal found
+            if hwnd == recent.hwnd or not self.matches(hwnd, recent.app):
+                return True
+            # Exclude owned dialogs, tool windows and notification surfaces.
+            if self.user.GetWindow(hwnd, 4) or self.user.GetWindowLongW(hwnd, -20) & 0x08000080:
+                return True
+            found = hwnd
+            return False
+
+        self.user.EnumWindows(visit, 0)
+        return found
+
     def focus(self, hwnd):
         if self.user.IsIconic(hwnd):
             self.user.ShowWindowAsync(hwnd, 9)  # SW_RESTORE
@@ -166,6 +248,24 @@ class Windows:
     def in_front(self, app):
         hwnd = self.user.GetForegroundWindow()
         return self.matches(hwnd, app) and not self.user.IsIconic(hwnd)
+
+
+def switch_other(recent, cancelled):
+    windows = Windows()
+    hwnd = windows.alternative(recent)
+    if not hwnd or hwnd == recent.hwnd:
+        return "no_other"
+    if cancelled.is_set() or not windows.matches(hwnd, recent.app):
+        return "stopped"
+    windows.focus(hwnd)
+    end = time.monotonic() + 0.8
+    while not cancelled.is_set():
+        if windows.user.GetForegroundWindow() == hwnd and windows.in_front(recent.app):
+            return "done"
+        if time.monotonic() >= end:
+            return "unconfirmed"
+        cancelled.wait(0.02)
+    return "stopped"
 
 
 def run(command, cancelled):

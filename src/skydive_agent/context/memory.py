@@ -396,11 +396,27 @@ class SharedKVCacheMemory32K:
         self._needs_prefill = True
         return True
 
-    def messages(self) -> list[dict[str, Any]]:
-        """Return the exact OpenAI/vLLM multimodal message list (100% prefix-cache aligned)."""
-        out: list[dict[str, Any]] = [{"role": "system", "content": self.system_prompt}]
-        for turn in self._turns:
-            out.append(self._format_message(turn.role, turn.text, turn.all_frames()))
+    def messages(self, *, recent_visual_turns: int | None = None) -> list[dict[str, Any]]:
+        """Build the wire view without changing memory, its prefix epoch or any stored images.
+
+        A public endpoint without image deduplication otherwise receives every screenshot
+        again on every step. Count visual turns, not frames, to preserve motion sequences.
+        The default remains the complete, prefix-cache-aligned conversation.
+        """
+        out: list[dict[str, Any]] = []
+        for turn in reversed(self._turns):
+            frames = turn.all_frames()
+            text = turn.text
+            if frames and recent_visual_turns is not None:
+                if recent_visual_turns > 0:
+                    recent_visual_turns -= 1
+                else:
+                    seqs = ",".join(str(f.seq) for f in frames)
+                    text += f"\n[Older screenshot seq={seqs} omitted. Use recall_history if needed.]"
+                    frames = []
+            out.append(self._format_message(turn.role, text, frames))
+        out.append({"role": "system", "content": self.system_prompt})
+        out.reverse()
         return out
 
     def messages_with_ephemeral_user(

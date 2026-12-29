@@ -2399,7 +2399,10 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                                         wire_norm = "double_click " + wire_norm[7:]
                                     elif wire_norm.startswith("click ") and wire_norm.endswith(" right"):
                                         wire_norm = "right_click " + wire_norm[6:-6].strip()
-                                    parsed = _parse_wire_action(wire_norm, item.get("target"))
+                                    if wire_norm.startswith("nav ") and hasattr(self, "parse_navigation"):
+                                        parsed = self.parse_navigation(wire_norm)
+                                    else:
+                                        parsed = _parse_wire_action(wire_norm, item.get("target"))
                                     # The session may finish with an empty message, which has no input to execute.
                                     ok = parsed is not None or wire_norm == 'done ""'
                                     err = None if ok else "unsupported_command"

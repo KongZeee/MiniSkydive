@@ -24,7 +24,7 @@ class Step:
 _APPS = "|".join(re.escape(k) for k in sorted(local_apps._BY_NAME, key=len, reverse=True))
 _BEGIN = re.compile(
     rf"(?:(?:请)?(?:帮我)?(?P<verb>打开|启动|切换到|切到|把|将|在|查看|读取|检查|最大化|还原)\s*)"
-    rf"(?P<app>{_APPS})(?:的?窗口|中|里)?(?P<tail>.*)",
+    rf"(?P<app>{_APPS}|[a-z]{{2,32}})(?:的?窗口|中|里)?(?P<tail>.*)",
     re.IGNORECASE,
 )
 _JOIN = re.compile(r"^[\s，,、;；]*(?:然后|接着|之后|并且|并|后)?[\s，,、]*再?\s*")
@@ -54,7 +54,9 @@ def parse(text):
         if not start:
             return None
         verb, name, rest = start.groups()
-        app = local_apps._BY_NAME[name.casefold()]
+        app = local_apps.by_name(name)
+        if app is None:
+            return None
         switch = verb not in ("打开", "启动")
         if verb in ("最大化", "还原", "读取"):
             rest = verb + rest

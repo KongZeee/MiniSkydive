@@ -34,6 +34,9 @@ Window {
     function phaseText() {
         if (pending) return t("正在启动本地服务…","Starting local service…")
         if (phase==="Local") return t("正在切换应用…","Switching apps…")
+        if (phase==="LocalWeb") return t("正在打开网页…","Opening the page…")
+        if (phase==="LocalLinks") return t("正在读取 B 站排行榜…","Reading the Bilibili chart…")
+        if (phase==="LocalVideo") return t("正在确认视频页…","Checking the video page…")
         if (phase==="LocalVision") return t("正在本机识别窗口文字…","Reading the window locally…")
         if (phase==="LocalAction") return t("正在本机操作并核对结果…","Acting and verifying locally…")
         if (phase==="Waiting") return elapsed>=10 ? t("模型响应较慢…","Still waiting…") :
@@ -119,6 +122,8 @@ Window {
                     dock.note(dock.t("操作已执行，未能完成复核。","Actions ran. Verification was unavailable."))
                 break
             case "panel":dock.openTab(v);break
+            case "choices":if(dock.visible)reply.showChoices(v);break
+            case "dismiss_choices":if(reply.choiceToken)reply.hide();break
             case "ink":
                 if(v.shape==="caption")dock.note(v.params.text)
                 else if(v.shape==="clear"){marks.clearAll();annotations.clearAll();reply.hide()}
@@ -363,10 +368,23 @@ Window {
         id:reply; objectName:"reply"; title:"MiniSkydive"
         property bool clearMaterial:false
         property string retryId:""
+        property string choiceToken:""
+        property var choices:[]
         flags:Qt.Tool|Qt.FramelessWindowHint|Qt.WindowStaysOnTopHint|Qt.NoDropShadowWindowHint|Qt.WindowDoesNotAcceptFocus
         transientParent:null
         color:"transparent";width:Math.min(dock.cfg.route_replies_to_captions ? 550:440,dock.width)
-        height:Math.min(202,Math.max(58,replyTxt.contentHeight+34))
+        height:choices.length ? 58+choiceList.implicitHeight : Math.min(202,Math.max(58,replyTxt.contentHeight+34))
+        function showChoices(data) {
+            showMessage(dock.t("找到多个匹配项，请选择一个","Choose a match"),"",true)
+            choiceToken=data.token
+            choices=data.names
+        }
+        onVisibleChanged:if(!visible && choiceToken) {
+            var token=choiceToken
+            choiceToken=""
+            choices=[]
+            bridge.dismiss(token)
+        }
         function showFailure(row) {
             var timed=row.state==="timeout"
             var title=timed ? dock.t("模型响应超时","Model response timed out") : dock.t("任务失败","Task failed")
@@ -377,6 +395,9 @@ Window {
         }
         function showMessage(txt,taskId,persistent){
             expire.stop()
+            if(choiceToken)bridge.dismiss(choiceToken)
+            choiceToken=""
+            choices=[]
             retryId=taskId || ""
             replyTxt.text=txt
             bridge.place("reply")
@@ -393,12 +414,41 @@ Window {
             layer.effect:InkShadow {}
             NumberAnimation on opacity {id:fade;from:.08;to:1;duration:150;running:false}
             Flickable {
-                x:18;y:14;width:Math.max(1,replyActions.x-x-8);height:parent.height-28
+                x:18;y:14;width:Math.max(1,replyActions.x-x-8);height:reply.choices.length ? 28 : parent.height-28
                 contentHeight:replyTxt.contentHeight;clip:true
                 boundsBehavior:Flickable.StopAtBounds
                 ScrollBar.vertical: ScrollBar{}
                 Text {id:replyTxt; objectName:"replyText"; width:parent.width; font.family:dock.family; font.pixelSize:15;color:dock.fg
                     textFormat:Text.PlainText;wrapMode:Text.Wrap;lineHeight:1.22; onTextChanged:parent.parent.contentY=0}
+            }
+            Column {
+                id:choiceList
+                x:12;y:46;width:parent.width-24;spacing:5
+                Repeater {
+                    model:reply.choices
+                    delegate: Rectangle {
+                        id:option
+                        required property int index
+                        required property string modelData
+                        objectName:"choice"+index
+                        width:choiceList.width; height:Math.max(36,optionLabel.implicitHeight+12); radius:9
+                        color:buttonHover.hovered ? (dock.light?"#220863ce":"#454d9fff") :
+                                                  (dock.light?"#0f203860":"#1fffffff")
+                        border.width:1;border.color:buttonHover.hovered?dock.accent:dock.edge
+                        Text {
+                            id:optionLabel
+                            anchors.left:parent.left;anchors.right:parent.right;anchors.margins:12
+                            anchors.verticalCenter:parent.verticalCenter
+                            font.family:dock.family;font.pixelSize:14;color:dock.fg
+                            textFormat:Text.PlainText;text:option.modelData;wrapMode:Text.WrapAnywhere
+                        }
+                        HoverHandler {id:buttonHover;cursorShape:Qt.PointingHandCursor}
+                        TapHandler {
+                            enabled:!dock.busy
+                            onTapped:bridge.choose(reply.choiceToken,option.index)
+                        }
+                    }
+                }
             }
             Row {
                 id:replyActions
@@ -409,7 +459,7 @@ Window {
                     visible:!!reply.retryId; enabled:!dock.busy
                     onClicked:if(bridge.retry(reply.retryId))reply.hide()
                 }
-                Tool {visible:!reply.retryId;glyph:"copy";ink:dock.sub;size:16;tip:dock.t("复制","Copy");onClicked:bridge.clipboard(replyTxt.text)}
+                Tool {visible:!reply.retryId && !reply.choiceToken;glyph:"copy";ink:dock.sub;size:16;tip:dock.t("复制","Copy");onClicked:bridge.clipboard(replyTxt.text)}
                 Tool {glyph:"close";ink:dock.sub;size:16;tip:dock.t("关闭","Close");onClicked:reply.hide()}
             }
         }

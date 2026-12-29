@@ -40,8 +40,10 @@ from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuick import QQuickWindow
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
+import guarded_ui
 import local_apps
 import local_tasks
+import local_web
 import transport
 from glass import Glass, RimProvider
 from shortcuts import ToggleShortcut, offset_for_original
@@ -60,6 +62,8 @@ class Bridge(QObject):
         self.client = None
         self.pending = None
         self.local_job = None
+        self.recent_window = None
+        self.pending_choices = None
         self.hidden = False
         self.tray = None
         self.shortcut = None
@@ -109,6 +113,8 @@ class Bridge(QObject):
                 w.hide()
             self.app.quit()
         elif kind == "stop":
+            self.discard_choices()
+            self.recent_window = None
             self.pending = None
             if self.local_job:
                 key, cancel = self.local_job
@@ -183,15 +189,45 @@ class Bridge(QObject):
             self.tasks[0]["retryable"] = False
             self.changed.emit("history", self.tasks)
 
-    def open_local(self, text, command=None, plan=None):
+    def discard_choices(self):
+        if self.pending_choices:
+            _, key, _, _ = self.pending_choices
+            self.pending_choices = None
+            self.process("task", dict(rowkey=key, state="stopped"))
+            self.changed.emit("dismiss_choices", True)
+
+    @Slot(str)
+    def dismiss(self, token):
+        if self.pending_choices and self.pending_choices[0] == token:
+            self.discard_choices()
+
+    @Slot(str, int, result=bool)
+    def choose(self, token, index):
+        if not self.pending_choices or self.pending_choices[0] != token:
+            return False
+        _, key, deadline, options = self.pending_choices
+        if (
+            self.closed or self.hidden or self.live or self.pending or self.local_job
+            or (self.client and self.client.live_on) or self.config.get("device_target") != "windows"
+            or not self.config.get("local_app_commands") or not self.config.get("local_workflows")
+            or not self.tasks or self.tasks[0]["id"] != key or self.tasks[0]["state"] != "choice"
+            or not 0 <= index < len(options.plans) or time.monotonic() >= deadline
+        ):
+            self.discard_choices()
+            return False
+        self.pending_choices = None
+        return self.open_local(self.tasks[0]["title"], selections=options.plans[index], previous=key)
+
+    def open_local(self, text, command=None, plan=None, other=None, route=None, selections=None, previous=None):
         started = time.perf_counter_ns()
-        key = f"local/{started}"
+        dock = int(self.windows["dock"].winId()) if selections else None
+        key = previous or f"local/{started}"
         cancel = threading.Event()
         self.local_job = (key, cancel)
         if self.client:
             self.client.tts_player.stop()
         self.process("task", dict(rowkey=key, state="active", title=text))
-        self.changed.emit("status", ["Working", "Local"])
+        self.changed.emit("status", ["Working", "LocalWeb" if route else "Local"])
         zh = self.config["zh"]
 
         def progress(phase):
@@ -200,35 +236,56 @@ class Bridge(QObject):
 
         def execute():
             output = ""
+            recent = None
             try:
-                if plan:
+                if selections:
+                    result, output = guarded_ui.run(selections, dock, cancel, progress, zh)
+                elif route:
+                    result, output = local_web.run(route, cancel, progress, zh)
+                elif other:
+                    result = local_apps.switch_other(other, cancel)
+                elif plan:
                     result, output = local_tasks.run(plan, cancel, progress, zh)
                 else:
                     result = local_apps.run(command, cancel)
+                if result == "done" and not (route or selections) and not cancel.is_set():
+                    app = other.app if other else (plan[-1].command if plan else command)[0]
+                    recent = local_apps.remember(app)
             except Exception as exc:
                 log.warning("Local app command: %s", type(exc).__name__)
-                result = "unverified" if plan else "error"
+                result = "unverified" if plan or route or selections else "error"
             elapsed = round((time.perf_counter_ns() - started) / 1e6)
             if not cancel.is_set():
-                self.incoming.emit("local_result", (key, result, elapsed, output))
+                self.incoming.emit("local_result", (key, result, elapsed, output, recent))
 
         threading.Thread(target=execute, name="Quick app command", daemon=True).start()
         return True
 
-    def local_result(self, key, result, elapsed, output=""):
+    def local_result(self, key, result, elapsed, output="", recent=None):
         if not self.local_job or self.local_job[0] != key:
             return
         self.local_job = None
+        self.recent_window = recent
         zh = self.config["zh"]
-        if result == "done":
+        if result == "choose":
+            token = str(time.perf_counter_ns())
+            self.pending_choices = (token, key, time.monotonic() + 30, output)
+            self.process("task", dict(rowkey=key, state="choice"))
+            self.changed.emit("choices", {"token": token, "names": list(output.names)})
+            QTimer.singleShot(30000, lambda: self.dismiss(token))
+            return
+        if result in ("done", "dispatched", "partial"):
             note = f"本机 · {elapsed} 毫秒" if zh else f"Local · {elapsed} ms"
-            self.process("task", dict(rowkey=key, state="done", note=note))
+            self.process("task", dict(rowkey=key, state=result, note=note))
             if output:
                 self.process("say", output)
             return
         messages = {
             "missing": ("未找到对应的应用，请检查开始菜单。", "No matching app in the Start menu."),
             "not_running": ("没有可以切换的窗口。", "No open window to switch to."),
+            "no_other": ("没有找到这个应用的另一个窗口。", "No other window found for this app."),
+            "no_target": ("未找到唯一可用窗口，请补充窗口名。", "Add more of the window title and try again."),
+            "no_control": ("没有找到唯一可选的同名控件，已停止。", "No unique selectable item found. Stopped."),
             "unconfirmed": ("未确认目标窗口已在前台，请查看任务栏。", "Could not confirm focus. Check the taskbar."),
             "unverified": ("无法确认窗口或控件状态，已停止后续步骤。", "Could not verify the window or control. Stopped here."),
             "error": ("本机操作未完成，请检查应用。", "Local action failed. Check the app."),
@@ -243,6 +300,8 @@ class Bridge(QObject):
             return False
         if self.pending or self.local_job:
             return False
+        self.discard_choices()
+        recent, self.recent_window = self.recent_window, None
         if (
             kind == "text"
             and not self.hidden and not self.live
@@ -253,6 +312,12 @@ class Bridge(QObject):
         ):
             if command := local_apps.match(text):
                 return self.open_local(text, command)
+            if other := local_apps.other_window(text, recent):
+                return self.open_local(text, other=other)
+            if self.config.get("local_web_commands") is True and (route := local_web.parse(text)):
+                return self.open_local(text, route=route)
+            if self.config.get("local_workflows") is True and (items := guarded_ui.parse(text)):
+                return self.open_local(text, selections=items)
             if self.config.get("local_workflows") is True and (plan := local_tasks.parse(text)):
                 return self.open_local(text, plan=plan)
         if not self.config.get("model") or self.config["model"] == "your-vision-model":
@@ -444,6 +509,7 @@ class Bridge(QObject):
         if self.closed:
             return
         self.closed = True
+        self.pending_choices = None
         if self.local_job:
             self.local_job[1].set()
         if self.tray:
@@ -587,6 +653,8 @@ def main():
     if not TEST:
         bridge.shortcut = ToggleShortcut(bridge.incoming)
         log.info("Show/hide shortcut %s", bridge.chord() or "unavailable")
+        # Prepare pinyin only from the shipped app names, outside the Qt event loop.
+        threading.Thread(target=local_apps.app_spellings, name="Quick names", daemon=True).start()
     engine = QQmlApplicationEngine()
     engine.addImageProvider("quickrim", RimProvider())
     engine.rootContext().setContextProperty("bridge", bridge)

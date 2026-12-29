@@ -88,6 +88,7 @@ class PostActionReflector:
         history_bounds: tuple[str, str] | None = None,
         session_index: str = "",
         frame_warning: str = "",
+        recent_visual_turns: int | None = None,
     ) -> ReflectionReport:
         executed = "\n".join(
             f"- [{format_ts(r.finished_at)}] {r.command.raw} -> {'ok' if r.ok else 'error: ' + (r.error or 'unknown')}"
@@ -145,6 +146,7 @@ class PostActionReflector:
             frame=post_action_frame,
             extra_frames=None,
             tag_prefix=f"reflect_step_{step}",
+            recent_visual_turns=recent_visual_turns,
         )
 
     async def evaluate_with_recall(
@@ -252,6 +254,7 @@ class PostActionReflector:
         frame: ScreenFrame | None,
         extra_frames: list[ScreenFrame] | None,
         tag_prefix: str,
+        recent_visual_turns: int | None = None,
     ) -> ReflectionReport:
         # Append directly onto the shared multi-turn memory -> 100% prefix hit with the preceding call!
         evicted = memory.append_user(
@@ -260,7 +263,7 @@ class PostActionReflector:
             extra_frames=extra_frames,
             tag=f"{tag_prefix}_prompt",
         )
-        messages = memory.messages()
+        messages = memory.messages(recent_visual_turns=recent_visual_turns)
         try:
             # A non-streaming provider can also keep the socket alive with blank lines.
             async with asyncio.timeout(self.response_timeout_s):

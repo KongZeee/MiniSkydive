@@ -64,6 +64,8 @@ Window {
         cursorSwitch.checked=v.virtual_cursor
         localApps.checked=v.local_app_commands
         localWorkflows.checked=v.local_workflows
+        localWeb.checked=v.local_web_commands
+        quickPlan.checked=v.guarded_navigation
         captions.checked=v.route_replies_to_captions
         theme.selected=index(themes,v.theme)
         language.selected=index(langList,v.ui_language)
@@ -81,6 +83,8 @@ Window {
             virtual_cursor:cursorSwitch.checked,route_replies_to_captions:captions.checked,
             local_app_commands:localApps.checked,
             local_workflows:localWorkflows.checked,
+            local_web_commands:localWeb.checked,
+            guarded_navigation:quickPlan.checked,
             theme:themes[theme.selected],ui_language:langList[language.selected]
         }
         if (protocol.selected===0 && !rec.url.match(/^https?:\/\/./)){
@@ -329,10 +333,14 @@ Window {
                 Page {
                     Head{text:panel.t("操作设备","Control target")}
                     Rail {id:device;options:["Windows","Android · ADB"]}
+                    Toggle{id:quickPlan;visible:!device.selected;text:panel.t("加速文字任务和连续导航","Speed up typed tasks and navigation")}
+                    Foot{visible:quickPlan.visible && quickPlan.checked;text:panel.t("语音暂停时，模型可一次规划多步。只连续选择你点名的标签、列表项和树节点，切换窗口时停止。","With voice paused, Quick can select named tabs, list and tree items in sequence. Changing windows stops the sequence.")}
                     Toggle{id:localApps;visible:!device.selected;text:panel.t("在本机打开或切换常用应用","Open or switch supported apps locally")}
                     Foot{visible:localApps.checked && !device.selected;text:panel.t("语音暂停时，输入「打开微信」等单条指令可直接执行，无需模型。","When voice is paused, typed commands like “Open Calculator” run without a model.")}
                     Toggle{id:localWorkflows;visible:localApps.checked && !device.selected;text:panel.t("在本机识别窗口文字并执行多步指令","Read windows and run multi-step commands locally")}
-                    Foot{visible:localWorkflows.visible && localWorkflows.checked;text:panel.t("试试「打开计算器，计算12×7」或「打开记事本，读取窗口文字」。仅匹配完整指令，搜索只填空白搜索框。","Try “打开计算器，计算12×7”. Only complete Chinese commands match. Search fills an empty search box.")}
+                    Foot{visible:localWorkflows.visible && localWorkflows.checked;text:panel.t("试试「打开计算器，计算12×7」或「在看板里选步道，再切到地图」。支持窗口名和控件简称，有多个匹配时由你点选。","Try “在看板里选步道，再切到地图”. Short names and initials work for windows and items. Choose from ties.")}
+                    Toggle{id:localWeb;visible:localApps.checked && !device.selected;text:panel.t("直接打开常用网站和搜索结果","Open supported sites and searches directly")}
+                    Foot{visible:localWeb.visible && localWeb.checked;text:panel.t("搜索词只交给指定网站。输入「打开 B 站，找个好看的视频」会从公开排行榜选取视频。","Queries go to the selected site. For Bilibili picks, Quick reads links on the public chart.")}
                     Head{visible:!device.selected;text:panel.t("显示器","Display")}
                     Rail {id:display;visible:!device.selected;options:panel.screens.map(function(s){return s==="auto"?panel.t("自动跟随","Auto"):"#"+s})}
                     Head {text:panel.t("截图长边","Capture size")+"     "+Math.round(edgeSize.value)+" px"}
@@ -393,8 +401,8 @@ Window {
                                     Txt{
                                         text:task.modelData.time+"     "+(panel.ui.cn?
                                              ({active:"执行中",done:"已完成",stopped:"已停止",failed:"失败",timeout:"响应超时",
-                                               completed_unverified:"已执行 · 未复核",unverified:"结果待确认"})[task.modelData.state]||task.modelData.state:
-                                             ({completed_unverified:"Executed · not verified",unverified:"Check result"})[task.modelData.state]||task.modelData.state)
+                                               choice:"待选择",dispatched:"已交给浏览器",partial:"部分完成",completed_unverified:"已执行 · 未复核",unverified:"结果待确认"})[task.modelData.state]||task.modelData.state:
+                                             ({choice:"Choose a match",dispatched:"Sent to browser",partial:"Partial",completed_unverified:"Executed · not verified",unverified:"Check result"})[task.modelData.state]||task.modelData.state)
                                              +(task.modelData.waitSeconds>=0 ? "  ·  "+task.modelData.waitSeconds+panel.t(" 秒"," s") : "")
                                         color:panel.accent;font.pixelSize:12;Layout.fillWidth:true
                                     }

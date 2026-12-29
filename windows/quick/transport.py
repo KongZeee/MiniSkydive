@@ -10,8 +10,11 @@ import threading
 from pathlib import Path
 from urllib.request import Request
 
+import guarded_ui
 import miniskydive_win as ms
+
 from skydive_agent.actions.windows_executor import list_windows_displays
+from skydive_agent.agent.quick_plan import navigation
 from skydive_agent.config import load_config
 
 log = logging.getLogger("quick")
@@ -39,6 +42,8 @@ def preferences():
         virtual_cursor=True,
         local_app_commands=True,
         local_workflows=True,
+        local_web_commands=True,
+        guarded_navigation=True,
         display_target="auto",
         device_target="windows",
         capture_max_edge=cfg.agent.watch_max_edge,
@@ -125,7 +130,8 @@ class Client(ms.MiniSkydiveWindowsClient):
     No Tk window / Tk timer is constructed. Connect only on a user request.
     """
 
-    extra_capabilities = ("action_wait",)
+    extra_capabilities = ("action_wait", "guarded_navigation")
+    parse_navigation = staticmethod(navigation)
 
     def __init__(self, signal):
         self.ui_queue = EventQueue(signal)
@@ -137,6 +143,7 @@ class Client(ms.MiniSkydiveWindowsClient):
         self.ws_url = ""
         self.tts_player = ms.LocalDesktopTTSPlayer()
         self.session_id = ""
+        self.navigation = None
         self.origin_x, self.origin_y, self.screen_w, self.screen_h = ms.get_windows_primary_bounds()
         self.executor = ms.WindowsExecutor(coord_space="pixel", display_target="auto")
         self.options(preferences())
@@ -152,6 +159,51 @@ class Client(ms.MiniSkydiveWindowsClient):
         self.display_target = self.executor.display_target = p["display_target"]
         self.tts_enabled = p["tts_enabled"]
         self.virtual_cursor_enabled = p["virtual_cursor"]
+        self.allow_navigation = p.get("guarded_navigation", True) is True and p["device_target"] == "windows"
+        if not self.allow_navigation:
+            self._cancel_navigation()
+
+    def _cancel_navigation(self):
+        if self.navigation:
+            self.navigation.cancel.set()
+            self.navigation = None
+
+    def _post_net(self, kind, payload):
+        if kind == "json" and payload.get("type") == "input.text.append":
+            self._cancel_navigation()
+            data = payload.get("data", {})
+            if self.allow_navigation and not self.live_on:
+                self.navigation = guarded_ui.Navigation(data.get("text", ""))
+            payload = {**payload, "data": {**data, "guarded_navigation": self.navigation is not None}}
+        return super()._post_net(kind, payload)
+
+    async def _execute_frame_action(self, parsed, target, frames, frame_seq):
+        chain = self.navigation
+        if parsed.verb == "nav":
+            if not chain or self.live_on or self.stop_flag.is_set() or not self.allow_navigation:
+                return False, "nav_interrupted"
+            return await asyncio.to_thread(chain.select, parsed.args["text"])
+        hwnd = None
+        if chain:
+            chain.anchor = None
+            if parsed.verb == "click" and parsed.args.get("button", "left") == "left":
+                frame = frames.lookup(frame_seq)
+                if frame and frame.display_bounds and frame.width > 0 and frame.height > 0:
+                    try:
+                        desktop = guarded_ui.Desktop()
+                        point = ms.map_windows_coords(
+                            parsed.args["x"], parsed.args["y"], frame=frame, primary_bounds=frame.display_bounds,
+                        )
+                        hwnd = desktop.point(*point)
+                    except (ValueError, OSError, TypeError):
+                        pass  # Optional targeting cannot fail the primary click.
+        result = await super()._execute_frame_action(parsed, target, frames, frame_seq)
+        if result[0] and hwnd and chain is self.navigation:
+            try:
+                chain.begin(desktop, hwnd)
+            except OSError:
+                chain.anchor = None
+        return result
 
     def _hydrate_saved_settings_to_backend(self):
         super()._hydrate_saved_settings_to_backend()
@@ -279,15 +331,18 @@ class Client(ms.MiniSkydiveWindowsClient):
             await asyncio.gather(self.runner, return_exceptions=True)
 
     def toggle(self, value):
+        self._cancel_navigation()
         self.live_on = value
         self._wake_live_event()
         return self._post_net("json", {"type": "live.start" if value else "live.stop", "data": {}})
 
     def stop(self):
+        self._cancel_navigation()
         self.tts_player.stop()
         self._post_net("json", {"type": "computer.input.nack", "data": {"scope": "user"}})
 
     def close(self):
+        self._cancel_navigation()
         if not self.thread:
             return
         self.stop()

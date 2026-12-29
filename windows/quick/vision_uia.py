@@ -8,6 +8,11 @@ import re
 import time
 from ctypes import wintypes
 
+if __package__:
+    from . import aliases
+else:
+    import aliases
+
 _OPERATIONS = {
     "+": ("plusButton", operator.add),
     "-": ("minusButton", operator.sub),
@@ -94,7 +99,7 @@ class Window:
         ):
             raise RuntimeError("Foreground window changed")
 
-    def _elements(self, control=None):
+    def _elements(self, control=None, *, root=None, exact_name=None):
         api = self.api
         self._guard()
         cache = self._uia.CreateCacheRequest()
@@ -105,7 +110,10 @@ class Window:
             if control is not None
             else self._uia.CreateTrueCondition()
         )
-        nodes = self._root.FindAllBuildCache(api.TreeScope_Descendants, condition, cache)
+        if exact_name is not None:
+            condition = self._uia.CreatePropertyCondition(api.UIA_NamePropertyId, exact_name)
+        parent = self._root if root is None else root
+        nodes = parent.FindAllBuildCache(api.TreeScope_Descendants, condition, cache)
         if nodes.Length > 2500:
             raise RuntimeError("Window too large for reliable control matching")
         for index in range(nodes.Length):
@@ -131,6 +139,93 @@ class Window:
         if not pattern:
             raise RuntimeError("Control does not support this operation")
         return pattern.QueryInterface(getattr(self.api, "IUIAutomation" + name + "Pattern"))
+
+    def _address(self, item):
+        # Browser documents and hyperlinks may expose their URL through either provider.
+        for name in ("Value", "LegacyIAccessible"):
+            try:
+                value = self._pattern(item, name).CurrentValue
+            except (OSError, RuntimeError, self._com.COMError):
+                continue
+            if value and value.startswith("https://"):
+                return value
+        return ""
+
+    def document(self, matches, cancel):
+        self._guard(cancel)
+        docs = [
+            doc for doc in self._elements(self.api.UIA_DocumentControlTypeId) if matches(self._address(doc))
+        ]
+        self._guard(cancel)
+        return docs[0] if len(docs) == 1 else None
+
+    def visible_links(self, document, cancel):
+        """Read links in a previously checked web document. Never invoke page controls."""
+        for index, item in enumerate(self._elements(self.api.UIA_HyperlinkControlTypeId, root=document)):
+            if index >= 60:
+                return
+            self._guard(cancel)
+            if item.CachedIsEnabled:
+                yield self._address(item), (item.CachedName or "").strip()
+
+    def still_at(self, document, matches, cancel):
+        current = matches(self._address(document))
+        self._guard(cancel)
+        return current
+
+    def select_navigation(self, label, cancel):
+        """Select exactly one visible navigation item. Never invoke, type, or press Enter."""
+        from skydive_agent.agent.quick_plan import safe_label
+
+        self._guard(cancel)
+        roles = {
+            self.api.UIA_TabItemControlTypeId, self.api.UIA_TreeItemControlTypeId,
+            self.api.UIA_ListItemControlTypeId, self.api.UIA_DataItemControlTypeId,
+        }
+        matches = [
+            e for e in self._elements(exact_name=label)
+            if e.CachedIsEnabled and (e.CachedName or "").strip() == label
+        ]
+        if not matches and getattr(cancel, "aliases", False):
+            candidates = [
+                aliases.Candidate((e.CachedName or "").strip(), e)
+                for e in self._elements()
+                if e.CachedIsEnabled and e.CachedControlType in roles
+            ]
+            matches = aliases.resolve(label, candidates)
+            if len(matches) > 1:
+                cancel.options = [m.name for m in matches if safe_label(m.name)]
+                return "nav_ambiguous"
+            if matches:
+                label = matches[0].name
+                matches = [matches[0].value]
+        if not matches:
+            return "not_ready"
+        if len(matches) != 1 or matches[0].CachedControlType not in roles or not safe_label(label):
+            return "nav_missing"
+        if label in getattr(cancel, "confirmed", set()):
+            return "nav_interrupted"
+        item = matches[0]
+        try:
+            pattern = self._pattern(item, "SelectionItem")
+        except RuntimeError:
+            return "nav_missing"
+        if (item.CurrentName or "").strip() != label or item.CurrentControlType != item.CachedControlType:
+            return "nav_missing"
+        self._guard(cancel)
+        if not pattern.CurrentIsSelected:
+            self._guard(cancel)
+            pattern.Select()
+        deadline = time.monotonic() + 0.25
+        while True:
+            self._guard(cancel)
+            if pattern.CurrentIsSelected and (item.CurrentName or "").strip() == label:
+                if hasattr(cancel, "confirmed"):
+                    cancel.confirmed.add(label)
+                return "done"
+            if time.monotonic() >= deadline:
+                return "nav_unverified"
+            cancel.wait(0.015)
 
     def search(self, query, cancel):
         """Only populate one unambiguous, empty search box. Do not submit."""
