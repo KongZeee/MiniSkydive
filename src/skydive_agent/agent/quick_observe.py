@@ -8,7 +8,7 @@ from typing import Literal
 
 from PIL import Image, ImageChops
 
-from ..types import ActionCommand, ScreenFrame
+from ..types import ActionCommand, ActionResult, ScreenFrame
 
 _REPEAT = re.compile(
     r"重复|双击|连[续点击]|多[次点]|再[点按击]|[两二三四五六七八九十\d]+\s*(?:下|次|遍)|"
@@ -33,6 +33,37 @@ def same_display(a: ScreenFrame, b: ScreenFrame) -> bool:
         and a.display_id == b.display_id
         and a.display_bounds == b.display_bounds
     )
+
+
+def selection_evidence(
+    before: ScreenFrame,
+    frames: list[ScreenFrame],
+    results: list[ActionResult],
+    targets: tuple[str, ...],
+    known_change: str = "unknown",
+) -> str:
+    """Check the observations before asking a separate reader what each screen actually selected."""
+    if not 0 < len(results) <= len(targets) or len(frames) != len(results):
+        return "missing"
+    for i, (result, frame) in enumerate(zip(results, frames, strict=True)):
+        if (
+            not result.ok or result.error or not same_display(before, frame)
+            or frame.ts <= max(result.finished_at, before.ts)
+        ):
+            return "missing"
+        cmd = result.command
+        if i:
+            if cmd.verb != "nav" or cmd.args.get("text") != targets[i]:
+                return "missing"
+        else:
+            point = single_click("", cmd)
+            if point is None:
+                return "other"
+            change = known_change if known_change != "unknown" else click_change(before, frame, point)
+            if change != "changed":
+                return "other" if change == "replaced" else "missing"
+        before = frame
+    return "ready"
 
 
 def blank_content(frame: ScreenFrame) -> bool | None:

@@ -10,6 +10,7 @@ Supports two execution modes against the SAME deployed model & shared KV-cache p
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
@@ -23,6 +24,20 @@ from urllib.parse import urlparse
 import httpx
 
 from ..config import LLMConfig, sanitize_api_token, sanitize_ascii_field
+
+
+async def _finish_sse(lines: AsyncIterator[str]) -> None:
+    """Consume the HTTP terminator so an otherwise complete stream can reuse its TLS socket."""
+    # [DONE] ends the application response. Never interpret trailing data or
+    # wait indefinitely for a provider that keeps the connection open.
+    try:
+        async with asyncio.timeout(0.04):
+            for _ in range(8):
+                line = await anext(lines, None)
+                if line is None or len(line) > 4096:
+                    return
+    except (TimeoutError, httpx.HTTPError, httpx.StreamError):
+        return
 
 
 class ModelResponseError(RuntimeError):
@@ -142,6 +157,7 @@ class UnifiedDualModeLLM:
         self._owns_client = http_client is None
         self._client = http_client or httpx.AsyncClient(
             timeout=httpx.Timeout(cfg.timeout_s, connect=10.0),
+            limits=httpx.Limits(max_connections=100, max_keepalive_connections=20, keepalive_expiry=45.0),
         )
         self.last_usage: dict[str, Any] = {}
         self.last_ttft_ms: float | None = None
@@ -191,6 +207,16 @@ class UnifiedDualModeLLM:
     def _base_root(self) -> str:
         b = self.cfg.base_url.rstrip("/")
         return b[:-3] if b.endswith("/v1") else b
+
+    def use_direct_qwen(self) -> bool:
+        """Windows Quick's explicit remote Qwen HTTP profile speaks ordinary chat completions."""
+        if self.cfg.dialect.lower() != "qwen4" or self._dedup_enabled:
+            return False
+        host = urlparse(self.cfg.base_url).hostname
+        if not host or host in {"localhost", "127.0.0.1", "::1"}:
+            return False  # Preserve discovery of the bundled local image proxy.
+        self._dedup_checked = True
+        return True
 
     async def _ensure_dedup_probe(self) -> bool:
         if self._is_deepseek_official():
@@ -394,11 +420,13 @@ class UnifiedDualModeLLM:
                             continue
                         raise ModelResponseError("Fast action", status=resp.status_code)
                     self._uploaded_img_keys.update(newly_sent)
-                    async for line in resp.aiter_lines():
+                    lines = resp.aiter_lines()
+                    async for line in lines:
                         if not line or not line.startswith("data:"):
                             continue
                         data_str = line[5:].strip()
                         if data_str == "[DONE]":
+                            await _finish_sse(lines)
                             break
                         try:
                             ev = json.loads(data_str)
@@ -427,6 +455,13 @@ class UnifiedDualModeLLM:
                 raise
 
     async def reflect_low_thinking(self, messages: list[dict[str, Any]]) -> LLMCallResult:
+        return await self._json_request(messages)
+
+    async def read_screen_json(self, messages: list[dict[str, Any]]) -> LLMCallResult:
+        """Read-only observation. No planning, completion claims, or reasoning rescue."""
+        return await self._json_request(messages, read_only=True)
+
+    async def _json_request(self, messages: list[dict[str, Any]], *, read_only: bool = False) -> LLMCallResult:
         await self._ensure_dedup_probe()
         t0 = time.perf_counter()
         force_keys: set[str] | None = None
@@ -434,7 +469,14 @@ class UnifiedDualModeLLM:
         dedup_retried = False
         for attempt in range(3):
             wire_msgs, newly_sent = self._compress_images(messages, force_upload_keys=force_keys)
-            payload = self.build_low_reflect_payload(wire_msgs)
+            if read_only:
+                payload = self.build_fast_action_payload(wire_msgs)
+                payload.pop("stream_options", None)
+                payload.update(stream=False, response_format={"type": "json_object"}, max_tokens=96)
+                if "temperature" in payload:
+                    payload["temperature"] = 0.0
+            else:
+                payload = self.build_low_reflect_payload(wire_msgs)
             try:
                 resp = await self._client.post(self._endpoint(), headers=self._headers(), json=payload)
             except (httpx.ConnectError, httpx.ConnectTimeout, httpx.RemoteProtocolError, httpx.ReadTimeout) as exc:
@@ -471,6 +513,8 @@ class UnifiedDualModeLLM:
         msg = choices[0].get("message") if choices else {}
         content = (msg.get("content") or "").strip() if isinstance(msg, dict) else ""
         reasoning = (msg.get("reasoning_content") or msg.get("reasoning") or "").strip() if isinstance(msg, dict) else ""
+        if read_only and (not content or choices[0].get("finish_reason") not in (None, "stop")):
+            raise ValueError("incomplete screen observation")
         if not content:
             # Reasoning hit reflect_max_tokens inside <think>; rescue strict JSON immediately with thinking disabled.
             rescue_instruction = (

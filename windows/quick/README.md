@@ -41,7 +41,17 @@
 
 拉取列表只请求模型元数据，不发送截图、指令或聊天历史。兼容 OpenAI 风格的模型列表和标准 Gemini Live 地址。改动服务地址或协议时请重新填写密钥。每套配置使用自己的历史目录。切换连接会关闭原有后端会话，下次需要模型时重新连接。切回同一配置可以继续使用该配置的历史。
 
-为兼容原版，使用中的密钥沿用原有本机设置文件的明文格式。切走时，Quick 用 Windows 当前用户的 DPAPI 加密保存该配置的密钥。请勿分享设置文件。切换配置不会更改语音和界面偏好。
+Quick 用 Windows 当前账户的 DPAPI 加密保存模型密钥，包括已切走的配置和在此版本中保存的当前配置。每个密钥都绑定到配置标识、协议和地址。只查看配置时不会改写旧设置。旧设置、语音服务或外部配置文件可能仍含明文凭据，请勿分享。切换模型不会更改语音和界面偏好。
+
+### 使用自部署的 Qwen 视觉模型
+
+在「模型连接」里选「Qwen HTTP」，填写兼容 Chat Completions 的服务地址（通常以 /v1 结尾），拉取并选择支持图片的模型。服务需要支持流式输出、JSON 响应和 Qwen 的思考开关。选择其他协议时，请重新核对地址和密钥。
+
+Windows Quick 会在首条短指令执行时并行查询模型上下文长度。恢复了历史的会话仍会先检查长度。远程 Qwen HTTP 连接跳过自定义图片去重探测，本机回环地址仍支持配套的去重代理。完整读取流结束标记后会尝试复用连接。实际延迟也取决于网络、图片大小和推理负载。
+
+对独立、目标明确的选择操作，Quick 会保留每一步的新画面，最多四步。复核请求只带画面和读图说明，模型读出实际选中项，由本机逐项核对名称和顺序。缺少证据、读图出错或内容不一致时，任务记录会提示「结果待确认」。请核对屏幕后再决定是否继续。涉及历史、条件或其他操作的任务仍可使用完整规划和复核。
+
+对于适用的单个输入框、工具选择和数值结果，Quick 会另读新画面，核对模型报告的内容。画图请求需要明确指定画布或画图工具。检测到独立的空白画布时，Quick 可以连续发送绘图手势并检查画布上的实际变化。中断不会撤销已落下的笔画。图标、颜色和复杂图案仍可能被误认。
 
 ### 本机快速打开应用
 
@@ -119,7 +129,11 @@ Click **−** to stop the current task, pause voice input and hide to the tray. 
 
 In **Connection**, edit the current profile name or use **New** for another provider. **Fetch models** requests model names without sending a screenshot or a prompt. Search and select a model that supports images or enter its ID manually. The provider may list text-only models as well. **Profiles** loads a saved connection into the form. **Save & apply** activates it. Finish the current task and pause voice before switching. Only inactive profiles can be removed. Their local history stays on disk.
 
-The original settings become the first profile. The active credential uses the original plaintext Windows settings format for compatibility. Inactive keys are protected with the current Windows user's DPAPI. Each profile has a separate history directory. Changing connections closes the old session and starts the new backend on demand.
+The original settings become the first profile. Quick protects model keys saved or archived here with the current Windows user's DPAPI. Viewing profiles leaves existing settings untouched. Legacy settings, external files and voice service credentials may still contain plaintext. Each profile has a separate history directory. Changing connections closes the old session and starts the new backend on demand.
+
+### Self-hosted Qwen
+
+Select **Qwen HTTP** for a vision model with Chat Completions, streaming, JSON output and the Qwen thinking switch. On supported Windows text tasks, a separate read of fresh screenshots checks up to four named selections, one literal field, the active tool or a stated numeric result. If the evidence is inconclusive, check the screen before retrying. For explicit in-app drawing on an isolated blank canvas, Quick can stream pen gestures and check for new marks. Interrupting leaves existing marks in place. Small icons, colors and complex drawings can still be misread.
 
 ### Local app commands
 
@@ -141,7 +155,7 @@ Standalone lookups such as **搜索 B 站** or **find GitHub** hand the homepage
 
 Eligible standalone action requests use the current screenshot, goal and action receipts from this task. Follow-ups, comparisons, live motion and verification retain their normal context. DeepSeek V4 relays receive a separate hint to disable reasoning for fast actions. Explicit pre-stream rejection of the hint enables a compatibility fallback. Verification keeps its original settings.
 
-Quick can prepare a post-action frame while the stream finishes. It checks a newly blank page locally for up to about 0.95 seconds and rechecks an unchanged click target before repeating an input. Explicit repeats and timed waits are preserved. The public DeepSeek API skips the initial proxy and vLLM metadata probes. Custom endpoints retain discovery.
+Quick can prepare a post-action frame while the stream finishes. It checks a newly blank page locally for up to about 0.95 seconds and rechecks an unchanged click target before repeating an input. Explicit repeats and timed waits are preserved. The public DeepSeek API skips the initial proxy and vLLM metadata probes. Remote Qwen HTTP endpoints skip the custom image deduplication probe. Loopback Qwen servers retain proxy detection.
 
 ### Waiting and retrying
 

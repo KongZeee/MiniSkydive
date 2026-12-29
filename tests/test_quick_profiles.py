@@ -72,6 +72,41 @@ def test_switch_round_trip_no_token_in_list_and_no_overlap_across_profiles(state
     assert "new-key" not in json.dumps(state)
 
 
+def test_qwen_http_profile_persists_only_bound_credentials_and_separate_history(state):
+    url = f"{SECOND}/models"
+    assert model_catalog.models_url(SECOND, "qwen4") == url
+    model_profiles.activate(
+        state, LLM, {"url": SECOND, "dialect": "qwen4", "model": "vision", "token": "test-secret"}, "", "Second",
+    )
+    model_profiles.protect_active(state, LLM)
+    original = json.dumps(state)
+    assert "test-secret" not in original and "old-key" not in original
+    assert state["token"] == "" and state["quick_protected_key"]
+    current, first = model_profiles.options(state, LLM)
+    assert current["hasKey"] and current["dialect"] == "qwen4"
+    scope = state["quick_history_scope"]
+    assert scope and not first.get("history_scope")
+    assert model_profiles.backend_settings(state, LLM)["token"] == "test-secret"
+    assert json.dumps(state) == original
+    with pytest.raises(ValueError, match="vault"):
+        model_profiles.backend_settings({**state, "url": FIRST}, LLM)
+    with pytest.raises(model_catalog.CatalogError, match="key"):
+        model_profiles.lookup_key(state, LLM, current["id"], SECOND, "deepseek")
+    model_profiles.activate(state, LLM, {}, first["id"])
+    model_profiles.protect_active(state, LLM)
+    assert state["quick_history_scope"] == ""
+    assert model_profiles.backend_settings(state, LLM)["token"] == "old-key"
+    assert "test-secret" not in json.dumps(state)
+    model_profiles.activate(state, LLM, {}, current["id"])
+    model_profiles.protect_active(state, LLM)
+    assert state["quick_history_scope"] == scope
+    assert model_profiles.backend_settings(state, LLM)["token"] == "test-secret"
+    record = {"url": SECOND, "dialect": "qwen4", "model": "free"}
+    model_profiles.activate(state, LLM, record, "", "No key")
+    model_profiles.protect_active(state, LLM)
+    assert "quick_protected_key" not in state and model_profiles.backend_settings(state, LLM)["token"] == ""
+
+
 def test_keyless_profile_does_not_inherit_even_at_the_same_host(state):
     add(state, "Local", FIRST, "")
     local, original = model_profiles.options(state, LLM)

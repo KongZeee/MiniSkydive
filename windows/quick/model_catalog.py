@@ -47,7 +47,7 @@ def saved_key(url: str, dialect: str, saved_url: str, saved_dialect: str, key: s
 def models_url(url: str, dialect: str) -> str:
     parts = _address(url)
     path = parts.path
-    if dialect == "deepseek" and parts.scheme in {"https", "http"}:
+    if dialect in {"deepseek", "qwen4"} and parts.scheme in {"https", "http"}:
         path = path.removesuffix("/chat/completions")
     elif dialect == "openai_realtime" and parts.scheme in {"wss", "ws"}:
         path = path.removesuffix("/realtime")

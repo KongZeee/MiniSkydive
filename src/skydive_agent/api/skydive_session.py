@@ -406,7 +406,9 @@ class _SkydiveWireExecutor:
         if verb in ("stroke", "circle", "ellipse", "mouse_down", "mouse_up"):
             is_android = self._session._resolved_target() == "android"
             use_frame = frame if is_android else (self._session.latest_app_frame or frame)
-            if verb in ("stroke", "circle", "ellipse") and not is_android:
+            # These Windows gestures paint the actual document. A second, synthetic
+            # path in the HUD obscures the result and can contaminate its screenshot.
+            if verb in ("stroke", "circle", "ellipse") and not is_android and not cmd.args.get("_document_ink"):
                 pts, color, fw, fh = _build_ink_stroke(
                     cmd,
                     use_frame,

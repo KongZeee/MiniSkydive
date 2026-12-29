@@ -56,6 +56,8 @@ def _archive(item):
     result["history_scope"] = item.get("history_scope", "")
     if item.get("inherit"):
         result["inherit"] = True
+    elif item.get("protected_key"):
+        result["protected_key"] = item["protected_key"]
     elif item.get("token"):
         raw = _dpapi(item["token"].encode("utf8"), _binding(item), True)
         result["protected_key"] = base64.b64encode(raw).decode("ascii")
@@ -94,7 +96,8 @@ def _profiles(state, llm):
         "dialect": state.get("dialect") or llm.dialect,
         "model": state.get("model") or llm.model,
         "token": state.get("token") or "",
-        "inherit": "token" not in state,
+        "protected_key": state.get("quick_protected_key", ""),
+        "inherit": "token" not in state and not state.get("quick_protected_key"),
     }
     others = state.get("quick_profiles", [])
     return [
@@ -142,6 +145,21 @@ def lookup_key(state, llm, profile_id, url, dialect):
     return model_catalog.saved_key(url, dialect, item["url"], item["dialect"], _key(item, llm))
 
 
+def protect_active(state, llm):
+    """Seal a newly selected key before Windows Quick persists the settings."""
+    if state.get("token"):
+        active = _profiles(state, llm)[0]
+        state["quick_protected_key"] = _archive(active)["protected_key"]
+        state["token"] = ""  # Legacy clients must not inherit an unrelated config key.
+
+
+def backend_settings(state, llm):
+    """Only the local backend needs the decrypted credential. Do not mutate saved state."""
+    if state.get("quick_protected_key"):
+        return {**state, "token": _key(_profiles(state, llm)[0], llm)}
+    return state
+
+
 def activate(state, llm, record, profile_id=None, name=None):
     """Prepare the whole switch in memory. Callers atomically persist the result."""
     items = _profiles(state, llm)
@@ -153,7 +171,7 @@ def activate(state, llm, record, profile_id=None, name=None):
     if any(i is not selected and i["name"].casefold() == name.casefold() for i in items):
         raise ValueError("duplicate")
     target = {k: record.get(k) or (selected or {}).get(k) for k in ("dialect", "url", "model")}
-    if not all(target.values()) or target["dialect"] not in {"deepseek", "openai_realtime", "gemini_live"}:
+    if not all(target.values()) or target["dialect"] not in {"deepseek", "qwen4", "openai_realtime", "gemini_live"}:
         raise ValueError("profile")
     key = record.get("token", "")
     inherit = False
@@ -190,6 +208,7 @@ def activate(state, llm, record, profile_id=None, name=None):
         quick_history_scope=scope,
         quick_profiles=archived,
     )
+    state.pop("quick_protected_key", None)
     if inherit:
         state.pop("token", None)
     else:

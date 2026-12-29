@@ -94,7 +94,7 @@ Window {
     }
     property var nav:[t("模型连接","Connection"),t("语音","Voice"),t("桌面控制","Desktop"),t("外观","Appearance"),t("任务记录","History")]
     property var icons:["model","mic","desktop","sliders","history"]
-    property var protocols:["deepseek","openai_realtime","gemini_live"]
+    property var protocols:["deepseek","openai_realtime","gemini_live","qwen4"]
     property var profiles:["sensevoice-small","paraformer-zh","whisper-small"]
     property var themes:["glass","light","dark","auto"]
     property var langList:["auto","zh-CN","en"]
@@ -161,10 +161,11 @@ Window {
         if(!rec.profileName){
             current=0;notice=saveError("name");profileName.forceActiveFocus();return
         }
-        if (protocol.selected===0 && !rec.url.match(/^https?:\/\/./)){
+        const http=rec.dialect==="deepseek" || rec.dialect==="qwen4"
+        if (http && !rec.url.match(/^https?:\/\/./)){
             current=0;notice=t("请填写 HTTP(S) 地址","Use an HTTP(S) endpoint");return
         }
-        if(protocol.selected!==0 && !rec.url.match(/^wss?:\/\/./)){
+        if(!http && !rec.url.match(/^wss?:\/\/./)){
             current=0;notice=t("请填写 WebSocket 地址","Use a WebSocket endpoint");return
         }
         let err=bridge.save(rec)
@@ -522,14 +523,15 @@ Window {
                         }
                     }
                     Rail {
-                        id:protocol; options:["HTTP VLM","OpenAI Realtime","Gemini Live"]
+                        id:protocol; objectName:"protocol"
+                        options:["HTTP VLM","OpenAI Realtime","Gemini Live","Qwen HTTP"]
                         onPicked:function(i){
                             panel.resetCatalog()
                             let p=panel.selectedProfile
                             if(p.id && i===panel.index(panel.protocols,p.dialect)){
                                 endpoint.text=p.url;modelName.text=p.model==="your-vision-model"?"":p.model
                             }else{
-                                endpoint.text=["","wss://api.openai.com/v1/realtime","wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"][i]
+                                endpoint.text=["","wss://api.openai.com/v1/realtime","wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",""][i]
                                 modelName.text=""
                             }
                             credential.clear()

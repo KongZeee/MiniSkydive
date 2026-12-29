@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import io
+import json
 import math
 import re
 import time
@@ -39,9 +40,16 @@ from ..context.memory import SharedKVCacheMemory32K
 from ..llm.client import DualModeLLM, ModelResponseError, UnifiedDualModeLLM
 from ..types import ActionCommand, ActionResult, EngineEvent, ReflectionDecision, ScreenFrame, format_ts
 from .prompts import build_system_prompt
-from .quick_observe import blank_content, click_change, loading_transition, same_display, single_click
-from .quick_plan import QUICK_SYSTEM, QuickParser, compact_messages, independent, suitable
-from .reflector import PostActionReflector
+from .quick_canvas import CANVAS_SYSTEM, INK, PALETTE_GRAMMAR, CanvasParser, blank_paper
+from .quick_icons import ICON_SYSTEM, tool_icons
+from .quick_observe import blank_content, click_change, loading_transition, same_display, selection_evidence, single_click
+from .quick_palette import COLOR_SYSTEM, find_palette
+from .quick_plan import (
+    CHOICE_SYSTEM, FIELD_SYSTEM, QUICK_SYSTEM, SELECTION_SYSTEM, QuickParser, compact_messages,
+    canvas_task, empty_content_goal, independent, intention_only, literal_field, requested_tool, selection_targets,
+    stated_number, suitable, visual_choice,
+)
+from .reflector import PostActionReflector, relative_change
 
 EventCallback = Callable[[EngineEvent], Awaitable[None] | None]
 _OVERLAY_VERBS = frozenset({"pen", "marker", "label", "caption", "clear"})
@@ -127,6 +135,7 @@ class SkyDiveRuntime:
 
         self._active_task: asyncio.Task[dict[str, Any]] | None = None
         self._prefill_task: asyncio.Task[None] | None = None
+        self._model_limit_task: asyncio.Task[None] | None = None
         self._server_len_checked: bool = False
         self._current_goal: str | None = None
         self._state: str = "idle"
@@ -944,7 +953,7 @@ class SkyDiveRuntime:
         except Exception:
             return 1.0
 
-    async def _prepare_next_frame(self) -> ScreenFrame | None:
+    async def _prepare_next_frame(self, *, after_input: float | None = None) -> ScreenFrame | None:
         """Overlap the post-action settle/capture with the remainder of the current stream.
 
         A draft frame is never committed here. The caller discards it if the model emits
@@ -964,8 +973,13 @@ class SkyDiveRuntime:
                 candidate = self._fresh_frame_provider(self._frame_seq + 1)
                 if inspect.isawaitable(candidate):
                     candidate = await candidate
-            if candidate is not None and candidate.ts > requested:
-                return candidate
+            if candidate is not None:
+                # On Windows a fast synchronous capture can share a clock tick
+                # with its request. It must still strictly postdate the input.
+                if candidate.ts > requested or (
+                    candidate.ts == requested and after_input is not None and candidate.ts > after_input
+                ):
+                    return candidate
         except Exception:
             pass  # The regular confirmation path handles unavailable or stale captures.
         return None
@@ -1051,6 +1065,16 @@ class SkyDiveRuntime:
             await asyncio.gather(interrupt, probe, return_exceptions=True)
 
     # ------------------------------------------------------------ core loop
+    async def _check_model_limit(self) -> None:
+        srv_len = await self.llm.detect_max_model_len()  # type: ignore[attr-defined]
+        eff = self.memory.set_server_max_model_len(srv_len)
+        if srv_len is not None:
+            print(
+                f"[CONTEXT] Configured={self.cfg.context.max_tokens}, "
+                f"server_max_model_len={srv_len} -> effective_window={eff}",
+                flush=True,
+            )
+
     async def _run_goal(
         self,
         goal: str,
@@ -1066,17 +1090,22 @@ class SkyDiveRuntime:
         # Use the same clear grammar without needing a frame or model request.
         task_started = time.monotonic()
         instant_clear = None if proactive_watch or early_partial else match_instant_clear(goal)
+        quick_qwen = (
+            self.duplex_control and self.track_action_wait and not instant_clear
+            and getattr(self.llm, "use_direct_qwen", lambda: False)()
+        )
         if not instant_clear and not self._server_len_checked:
             self._server_len_checked = True
             if hasattr(self.llm, "detect_max_model_len"):
-                srv_len = await self.llm.detect_max_model_len()  # type: ignore[attr-defined]
-                eff = self.memory.set_server_max_model_len(srv_len)
-                if srv_len is not None:
-                    print(
-                        f"[CONTEXT] Configured={self.cfg.context.max_tokens}, "
-                        f"server_max_model_len={srv_len} -> effective_window={eff}",
-                        flush=True,
-                    )
+                # A short fresh request can overlap discovery. Restored history needs
+                # the server's context bound before it can be sent.
+                if (
+                    quick_qwen and not proactive_watch and not early_partial and len(goal) <= 256
+                    and not self.memory.stats()["kept_turns"]
+                ):
+                    self._model_limit_task = asyncio.create_task(self._check_model_limit())
+                else:
+                    await self._check_model_limit()
 
         if not proactive_watch and not early_partial:
             self._tasks_processed += 1
@@ -1156,6 +1185,9 @@ class SkyDiveRuntime:
         final_status = "max_steps"
         acted_any = (not proactive_watch) and (not early_partial)
         track_wait = self.track_action_wait and not proactive_watch and not early_partial
+        # The remote planner reads history via recall directives. It does not
+        # need the user's absolute Windows profile directory in every request.
+        history_label = "local session history" if quick_qwen else str(self.history.history_path)
         # Limit *outgoing* image history only on ordinary paused, typed Quick tasks.
         # Leave the full visual context available to explicit comparisons and recall.
         recent_visual_turns = None
@@ -1172,12 +1204,18 @@ class SkyDiveRuntime:
         action_succeeded = bool(opening_note)
         action_failed = False
         after_transition = False
-        quick_plan = (
+        paused_desktop = (
             self.guarded_navigation and track_wait and source == "text"
             and not instant_clear and self.cfg.agent.coord_space == "pixel"
-            and not _NEEDS_EARLIER_VIEWS.search(goal) and suitable(goal)
+            and not _NEEDS_EARLIER_VIEWS.search(goal)
             and not getattr(self.llm, "_dedup_enabled", False)
             and self._pull_after_wait is not None and self._pull_after_wait()
+        )
+        quick_plan = paused_desktop and suitable(goal)
+        number_change = (
+            relative_change(goal) if quick_qwen and track_wait and source == "text" and self.guarded_navigation
+            and not instant_clear and not opening_note and not _TIMED_GOAL.search(goal)
+            and self._pull_after_wait is not None and self._pull_after_wait() else None
         )
         quick_task = quick_plan
         observe_inputs = quick_task and not self.cfg.agent.dry_run and not _TIMED_GOAL.search(goal)
@@ -1190,16 +1228,39 @@ class SkyDiveRuntime:
             and not quick_plan and not instant_clear and not _NEEDS_EARLIER_VIEWS.search(goal)
             and not getattr(self.llm, "_dedup_enabled", False)
         )
-        standalone = (quick_task or live_candidate) and independent(
-            goal,
-            (
-                m["content"] for m in self.memory.messages(recent_visual_turns=0)
-                if m["role"] == "user" and isinstance(m["content"], str)
-                and "user request (" in m["content"].lower()
-            ),
+
+        def prior_requests():
+            for m in self.memory.messages(recent_visual_turns=0):
+                if m["role"] == "user" and isinstance(m["content"], str) and "user request (" in m["content"].lower():
+                    yield m["content"]
+
+        standalone = (quick_task or live_candidate) and independent(goal, prior_requests())
+        verify_choice = (
+            paused_desktop and quick_qwen and not opening_note and not _TIMED_GOAL.search(goal)
+            and hasattr(self.llm, "read_screen_json") and visual_choice(goal, prior_requests())
         )
+        if verify_choice:
+            quick_plan = quick_task = standalone = True
+            observe_inputs = not self.cfg.agent.dry_run
+        document_drawing = (
+            quick_qwen and paused_desktop and not opening_note and not _TIMED_GOAL.search(goal)
+            and canvas_task(goal, prior_requests())
+        )
+        paper = await asyncio.to_thread(blank_paper, initial_frame) if document_drawing and initial_frame else None
+        canvas_mode = paper is not None
+        previous_marks = set()
+        canvas_errors = 0
+        ink_sent = False
         compact_task = quick_task and standalone
         live_first = live_candidate and standalone
+        can_read_back = (
+            quick_qwen and standalone and not opening_note
+            and not _TIMED_GOAL.search(goal) and self.cfg.agent.coord_space == "pixel"
+            and hasattr(self.llm, "read_screen_json")
+        )
+        targets = selection_targets(goal) if can_read_back and not verify_choice else ()
+        field = literal_field(goal) if can_read_back and compact_task else None
+        evidence: list[ScreenFrame] = []
 
         def _detect_cycle(sigs: list[str]) -> int:
             """Return cycle length (1, 2, or 3) if recent actions are repeating/oscillating, else 0."""
@@ -1285,9 +1346,9 @@ class SkyDiveRuntime:
                     self._initial_frame_recorded = True
                     frame_info = (
                         f"Initial screenshot seq={attach_frame.seq} captured at {attach_frame.ts_str} "
-                        f"(archived in {self.history.history_path})."
+                        f"(archived in {history_label})."
                         if attach_frame is not None
-                        else f"History archived in {self.history.history_path}."
+                        else f"History archived in {history_label}."
                     )
                     fast_user_text = (
                         f"[MODE: FAST_ACTION]\n"
@@ -1383,7 +1444,7 @@ class SkyDiveRuntime:
                         self._live_stream_notes.clear()
                     self._live_speech_event.clear()
                     recall_block = (
-                        f"\nRecalled excerpts from {self.history.history_path}:\n{recalled_history}\n"
+                        f"\nRecalled excerpts from {history_label}:\n{recalled_history}\n"
                         if recalled_history
                         else "\n"
                     )
@@ -1407,9 +1468,43 @@ class SkyDiveRuntime:
                     fast_user_text += "\n" + opening_note
                 before_input = self._latest_frame
                 if had_live_motion or attach_extra_frames or self._live_speech_event.is_set():
+                    if canvas_mode:
+                        final_status = "unverified"
+                        break
                     compact_task = False
+                    verify_choice = False
+                    targets = ()
+                    field = None
                     last_click = None
-                if quick_plan:
+                if targets and evidence:
+                    fast_user_text += (
+                        f"\nInputs already sent for the first {len(evidence)} selections. "
+                        "Check the latest screen. Never replay those selections. "
+                        f"Remaining labels in order: {json.dumps(targets[len(evidence):], ensure_ascii=False)}."
+                    )
+                focus_selection = (
+                    step == 1 and len(targets) == 1 and latest_attached is not None
+                    and (quick_plan or live_first)
+                )
+                focus_choice = verify_choice and step == 1 and latest_attached is not None
+                color_grid = {}
+                icon_view, icons = None, ()
+                if focus_choice and "前景色" in goal:
+                    color_grid = await asyncio.to_thread(find_palette, latest_attached, None)
+                elif focus_choice and requested_tool(goal):
+                    icon_view, icons = await asyncio.to_thread(tool_icons, latest_attached)
+                if canvas_mode and (
+                    latest_attached is None or post_action_stale_note or not same_display(initial_frame, latest_attached)
+                    or not await asyncio.to_thread(paper.visible, latest_attached)
+                ):
+                    final_status = "unverified"
+                    break
+                if canvas_mode:
+                    palette = await asyncio.to_thread(find_palette, latest_attached, paper)
+                    fast_user_text = f"Current request: {goal}\nLatest screen: {latest_attached.width}x{latest_attached.height} px."
+                    if canvas_errors:
+                        fast_user_text += "\nThe last response contained no usable pen command. No ink has been sent."
+                elif quick_plan:
                     fast_user_text = fast_user_text.replace(
                         _FAST_OUTPUT,
                         "For multi-item navigation, stream the click and all remaining named nav steps now.",
@@ -1442,17 +1537,27 @@ class SkyDiveRuntime:
                         st = self.memory.stats()
                         self.history.log_eviction(st["evicted_turns"], st["kept_turns"], st["estimated_tokens"])
                     action_messages = None
-                    if compact_task and quick_plan and latest_attached is not None:
+                    if canvas_mode:
+                        action_messages = compact_messages(fast_user_text, latest_attached, [])
+                    elif (compact_task and quick_plan or focus_selection) and latest_attached is not None:
                         action_messages = compact_messages(fast_user_text, latest_attached, all_steps)
                     if action_messages is None:
+                        canvas_mode = False
                         visual_limit = 1 if live_first and step == 1 and latest_attached is not None else recent_visual_turns
                         action_messages = self.memory.messages(recent_visual_turns=visual_limit)
 
-                if quick_plan:
+                if quick_plan or focus_selection or canvas_mode:
                     # Keep the full planner and verifier prompts in memory. Only the
                     # fast request gets the short action grammar.
-                    action_messages[0] = {"role": "system", "content": QUICK_SYSTEM}
-                    if step == 1 and latest_attached is not None:
+                    system = FIELD_SYSTEM if field else SELECTION_SYSTEM if focus_selection else QUICK_SYSTEM
+                    if focus_choice:
+                        system = COLOR_SYSTEM if color_grid else CHOICE_SYSTEM
+                        if icon_view:
+                            system = ICON_SYSTEM
+                    if canvas_mode:
+                        system = CANVAS_SYSTEM + (PALETTE_GRAMMAR if palette else "")
+                    action_messages[0] = {"role": "system", "content": system}
+                    if step == 1 and latest_attached is not None and not canvas_mode:
                         parts = action_messages[-1]["content"]
                         if isinstance(parts, list) and parts and parts[0].get("type") == "text":
                             parts[0]["text"] = (
@@ -1460,7 +1565,20 @@ class SkyDiveRuntime:
                                 f"{opening_note}"
                                 f"Latest screen: {latest_attached.width}x{latest_attached.height} px."
                             )
-                parser = QuickParser(goal) if quick_plan else LineActionParser()
+                            if icon_view:
+                                parts.append({"type": "image_url", "image_url": {"url": icon_view.data_url()}})
+                if canvas_mode and latest_attached is not None:
+                    parser = CanvasParser(
+                        latest_attached.width, latest_attached.height, paper, previous=previous_marks, palette=palette,
+                    )
+                elif quick_plan or focus_selection or field:
+                    parser = QuickParser(
+                        goal, selection_only=focus_selection or focus_choice, field_value=field[1] if field else None,
+                        bounds=(latest_attached.width, latest_attached.height) if latest_attached else None,
+                        palette=color_grid, icons=icons,
+                    )
+                else:
+                    parser = LineActionParser()
                 raw_chunks: list[str] = []
                 step_results: list[ActionResult] = []
                 cmd_queue: asyncio.Queue[ActionCommand | None] = asyncio.Queue()
@@ -1471,19 +1589,53 @@ class SkyDiveRuntime:
                 action_finished = None
                 nav_outcome = None
                 blocked_repeat = False
+                numeric_result = ""
+                pending_answer = None
+                intermediate: list[ScreenFrame] = []
 
                 async def executor_worker() -> None:
                     nonlocal settled_frame, next_capture, action_finished, nav_outcome, inputs_completed
-                    nonlocal blocked_repeat
+                    nonlocal blocked_repeat, pending_answer, numeric_result
                     while True:
                         cmd = await cmd_queue.get()
                         if cmd is None:
+                            return
+                        if canvas_mode and (
+                            (step_results and (not step_results[-1].ok or step_results[-1].error))
+                            or (step_results and cmd.verb not in INK and not cmd.args.get("_document_swatch"))
+                            or self._live_speech_event.is_set() or self._live_stream_frames or inputs_completed >= 48
+                        ):
                             return
                         if cmd.verb == "nav" and (
                             nav_outcome or not quick_plan or not step_results or not step_results[-1].ok
                             or step_results[-1].error or step_results[-1].command.verb not in ("click", "nav")
                         ):
                             continue
+                        if targets and cmd.verb == "nav":
+                            position = len(evidence) + len(step_results)
+                            if position >= len(targets) or cmd.args.get("text") != targets[position]:
+                                nav_outcome = "nav_missing"
+                                continue
+                            # Preserve the selection before a streamed navigation replaces it.
+                            candidate = await (
+                                next_capture or self._prepare_next_frame(after_input=step_results[-1].finished_at)
+                            )
+                            next_capture = None
+                            action_finished = None
+                            if (
+                                candidate is None or candidate.ts <= step_results[-1].finished_at
+                                or before_input is None or not same_display(before_input, candidate)
+                            ):
+                                nav_outcome = "nav_unverified"
+                                continue
+                            if len(step_results) == 1:
+                                point = single_click("", step_results[0].command)
+                                if point is None or await asyncio.to_thread(
+                                    click_change, before_input, candidate, point,
+                                ) in ("unknown", "unchanged"):
+                                    nav_outcome = "nav_unverified"
+                                    continue
+                            intermediate.append(candidate)
                         if next_capture is not None:
                             next_capture.cancel()
                             await asyncio.gather(next_capture, return_exceptions=True)
@@ -1500,6 +1652,21 @@ class SkyDiveRuntime:
                             continue
                         if blocked_repeat:
                             continue
+                        if numeric_result:
+                            continue  # A display claim ends this burst pending a blind check.
+                        if (
+                            quick_qwen and (paused_desktop or number_change) and inputs_completed and not tools_ran and not action_failed
+                            and not step_results and not document_drawing and not field and not targets
+                            and not had_live_motion and not self._live_stream_frames and not self._live_speech_event.is_set()
+                            and hasattr(self.llm, "read_screen_json")
+                            and (number_change or re.search(
+                                r"计算|算出|数值|结果|乘以|除以|\b(?:calculate|result|value)\b", goal, re.IGNORECASE,
+                            ))
+                        ):
+                            numeric_result = stated_number(cmd)
+                            if numeric_result and cmd.verb == "say":
+                                pending_answer = cmd
+                                cmd = ActionCommand(verb="done", args={}, raw="done")
                         if (
                             last_click is not None and last_change == "unchanged"
                             and not step_results and single_click(goal, cmd) == last_click
@@ -1583,7 +1750,7 @@ class SkyDiveRuntime:
                         ):
                             inputs_completed += 1
                         if (
-                            track_wait and source == "text" and not stream_finished
+                            track_wait and source == "text" and not stream_finished and not canvas_mode
                             and len(step_results) == 1 and res.ok and not res.error
                             and cmd.verb in ("click", "double_click", "open_app", "open_url", "hotkey", "press", "type", "scroll")
                             and self._pull_after_wait is not None and self._pull_after_wait()
@@ -1591,7 +1758,9 @@ class SkyDiveRuntime:
                             and self.cfg.agent.post_action_settle_ms > 0
                         ):
                             action_finished = time.monotonic()
-                            next_capture = asyncio.create_task(self._prepare_next_frame())
+                            next_capture = asyncio.create_task(
+                                self._prepare_next_frame(after_input=res.finished_at if targets else None)
+                            )
                         await self._emit("action.result", step=step, **res.to_dict())
                         if cmd.verb == "say" and str(cmd.args.get("text", "")).strip():
                             await self._emit("assistant.reply", step=step, source="fast", text=str(cmd.args["text"]).strip())
@@ -1660,12 +1829,31 @@ class SkyDiveRuntime:
                 ttft_ms = 0.0 if instant_clear and step == 1 else self.llm.last_ttft_ms
                 self.memory.record_usage(fast_usage)
                 raw_action_text = "".join(raw_chunks).strip() or "noop"
+                if isinstance(parser, CanvasParser):
+                    if parser.seen:
+                        previous_marks = parser.seen
+                    raw_action_text = "\n".join(r.command.raw for r in step_results) or "noop"
                 if isinstance(parser, QuickParser):
                     # A rejected suffix was proposed but never executed. Do not teach
                     # the next turn that those commands ran.
                     raw_action_text = "\n".join(r.command.raw for r in step_results) or "noop"
-                    if parser.blocked or nav_outcome or not step_results:
+                    # A discarded, premature suffix cannot relax the constraints of a
+                    # literal field request. Re-observe the field after focusing it.
+                    focused = field and len(step_results) == 1 and step_results[0].command.verb == "click"
+                    # Reuse the short grammar after a valid click. A discarded
+                    # suffix still needs a new model decision on the fresh screen.
+                    reobserve = (
+                        quick_qwen and compact_task and parser.first == "click" and len(step_results) == 1
+                        and step_results[0].ok and not step_results[0].error
+                    )
+                    if (parser.blocked and not (focused or reobserve)) or nav_outcome or not step_results:
                         quick_plan = False
+                if pending_answer:
+                    raw_action_text = "done"
+                if (color_grid or icons) and not step_results:
+                    self.history.log_actions(step, "noop", [], ttft_ms=ttft_ms)
+                    final_status = "unverified"
+                    break
                 if blocked_repeat:
                     raw_action_text = "# unchanged target, duplicate input withheld"
                 self.history.log_actions(step, raw_action_text, step_results, ttft_ms=ttft_ms)
@@ -1739,6 +1927,8 @@ class SkyDiveRuntime:
                     r.command.verb not in ("say", "done", "noop", "escalate", *_OVERLAY_VERBS) for r in step_results
                 )
                 had_overlay = any(r.command.verb in _OVERLAY_VERBS for r in step_results)
+                if document_drawing:
+                    ink_sent |= any(r.ok and not r.error and r.command.verb in INK for r in step_results)
                 any_overlay_executed_in_task |= had_overlay
                 is_pure_wait = bool(step_results) and all(r.command.verb == "wait" for r in step_results)
                 after_transition = bool(step_results) and step_results[-1].ok and step_results[-1].command.verb in (
@@ -1807,8 +1997,92 @@ class SkyDiveRuntime:
                         last_click = single_click(goal, step_results[0].command)
                         if last_click is not None:
                             last_change = await asyncio.to_thread(click_change, before_input, post_frame, last_click)
+                selection = ()
+                # An empty/invalid first response may have needed a planner. No desktop
+                # action occurred, so its first subsequent click still needs verification.
+                if targets and any(r.command.verb not in ("escalate", "wait", "noop") for r in step_results):
+                    if (
+                        before_input is None or step_results[0].command.verb != "click"
+                        or not after_transition or self._live_stream_frames or self._live_speech_event.is_set()
+                    ):
+                        targets = ()
+                    else:
+                        # A missing control produced no input. Use the final capture for the last
+                        # successful action, replacing any speculative frame for that same action.
+                        frames = intermediate[:len(step_results) - 1]
+                        if post_frame is not None and post_frame_fresh:
+                            frames.append(post_frame)
+                        state = await asyncio.to_thread(
+                            selection_evidence, before_input, frames, step_results, targets[len(evidence):], last_change,
+                        )
+                        if state == "missing":
+                            all_steps.append({"step": step, "actions": [r.to_dict() for r in step_results], "reflection": None})
+                            final_status = "unverified"
+                            break
+                        if state == "ready":
+                            evidence.extend(frames)
+                            if len(evidence) == len(targets):
+                                selection = targets
+                        else:
+                            targets = ()  # A new page needs the ordinary visual planner.
+                verify_field = None
+                if field and any(r.command.verb == "type" for r in step_results):
+                    if (
+                        len(step_results) == 1 and step_results[0].ok and not step_results[0].error
+                        and step_results[0].command.args.get("text") == field[1]
+                        and not action_failed and not tools_ran and not self._live_stream_frames
+                        and not self._live_speech_event.is_set() and before_input is not None
+                        and post_frame is not None and post_frame_fresh and same_display(before_input, post_frame)
+                        and post_frame.ts > step_results[0].finished_at
+                        and post_frame.jpeg_bytes != before_input.jpeg_bytes
+                    ):
+                        verify_field = field
+                        evidence = [post_frame]
+                    else:
+                        all_steps.append({"step": step, "actions": [r.to_dict() for r in step_results], "reflection": None})
+                        final_status = "unverified"
+                        break
+                visual_result = bool(
+                    (verify_choice and len(step_results) == 1 and step_results[0].command.verb == "click")
+                    or (canvas_mode and ink_sent)
+                    or (
+                        quick_qwen and paused_desktop and inputs_completed and not opening_note
+                        and not numeric_result and not action_failed and not tools_ran
+                        and not had_live_motion and hasattr(self.llm, "read_screen_json")
+                        and any(r.command.verb == "done" for r in step_results) and empty_content_goal(goal)
+                    )
+                )
+                if visual_result or numeric_result:
+                    # The answer itself has no post-action frame. Obtain a clean
+                    # image, independent of crosshairs, execution traces and claims.
+                    if not had_gui_action:
+                        post_frame, post_frame_fresh = await self._capture_post_action_frame(
+                            f"outcome_step_{step}", fresh_after=time.time(),
+                        )
+                    if (
+                        not post_frame_fresh or post_frame is None or before_input is None
+                        or not same_display(before_input, post_frame) or action_failed or tools_ran
+                        or any(not r.ok or r.error for r in step_results)
+                        or self._live_speech_event.is_set() or self._live_stream_frames
+                        or (paper is not None and not await asyncio.to_thread(paper.visible, post_frame))
+                        or (canvas_mode and (parser.truncated or not await asyncio.to_thread(
+                            paper.marked, initial_frame, post_frame,
+                        )))
+                    ):
+                        final_status = "unverified"
+                        break
+                    evidence = [post_frame]
+                    if number_change and numeric_result:
+                        if (
+                            initial_frame is None or initial_frame.ts >= post_frame.ts
+                            or not same_display(initial_frame, post_frame)
+                        ):
+                            final_status = "unverified"
+                            break
+                        evidence.insert(0, initial_frame)
+                read_back = bool(selection or verify_field or visual_result or numeric_result)
                 marker_pt: tuple[int, int] | None = None
-                if post_frame is not None and had_gui_action and not is_pure_wait:
+                if post_frame is not None and had_gui_action and not is_pure_wait and not read_back and not document_drawing:
                     post_frame, marker_pt = self._annotate_pointer_marker(
                         post_frame,
                         step_results,
@@ -1849,8 +2123,20 @@ class SkyDiveRuntime:
                     repeated_same_action = cycle_len > 0
 
                 fast_emitted_done = any(r.command.verb == "done" for r in step_results)
+                if canvas_mode and not visual_result:
+                    if action_failed or fast_escalated or (not ink_sent and step >= 4):
+                        final_status = "unverified"
+                        break
+                    if not ink_sent and (fast_emitted_done or not step_results) and step < self.cfg.agent.max_steps_per_task:
+                        canvas_errors += 1
+                        if canvas_errors > 1:
+                            final_status = "unverified"
+                            break
+                        pending_fast_frame = latest_attached
+                        continue
                 fast_stopped = (
                     (not step_results)
+                    or read_back
                     or fast_emitted_done
                     or fast_escalated
                     or (not had_gui_action)
@@ -1892,8 +2178,15 @@ class SkyDiveRuntime:
                 hit_burst_cap = (burst_steps >= max(1, self.cfg.agent.fast_burst_max_steps)) and not fast_emitted_done
                 empty_stop = not step_results
                 fast_gave_up_noop = (not has_real_action) and (not proactive_watch)
+                only_promised = (
+                    track_wait and self.duplex_control and not inputs_completed and not tools_ran
+                    and not any_overlay_executed_in_task and intention_only(goal, step_results)
+                )
+                missing_ink = document_drawing and not ink_sent
                 needs_reflect = (
                     self.cfg.agent.reflect_mode.lower() == "always"
+                    or only_promised
+                    or missing_ink
                     or any_gui_executed_in_task
                     or fast_escalated
                     or fast_gave_up_noop
@@ -1906,6 +2199,7 @@ class SkyDiveRuntime:
                 # ScreenCaptureKit excludes our HUD, so the reflector cannot verify it visually.
                 if (
                     any_overlay_executed_in_task
+                    and not document_drawing
                     and not any_gui_executed_in_task
                     and not had_error
                     and not fast_escalated
@@ -1969,7 +2263,17 @@ class SkyDiveRuntime:
                 #     so real-time dynamic apps/games have ZERO visual blind spots.
                 # ============================================================
                 quick_plan = False
-                if blocked_repeat:
+                canvas_mode = False
+                if read_back:
+                    loop_note = ""
+                elif missing_ink:
+                    loop_note = "No drawing gesture has reached the document. A promise, a tool selection or an overlay is not a drawing."
+                elif only_promised:
+                    loop_note = (
+                        "No desktop input was executed. Announcing an intention does not complete the request. "
+                        "Assess the actual work still required from the screen."
+                    )
+                elif blocked_repeat:
                     loop_note = (
                         f"A duplicate click at {prior_click} was withheld because the target area had not changed. "
                         "Inspect the refreshed screen for progress and existing selections. "
@@ -2039,11 +2343,15 @@ class SkyDiveRuntime:
                 think_recorder = asyncio.create_task(_record_frames_during_think())
                 try:
                     checking_result = bool(
-                        track_wait and action_succeeded and not action_failed
+                        track_wait and action_succeeded and not action_failed and not only_promised and not missing_ink
+                        and not read_back
                         and step_results and step_results[-1].command.verb == "done"
                     )
-                    await self._emit("reflection.started", step=step, verifying=checking_result)
+                    await self._emit("reflection.started", step=step, verifying=checking_result or read_back)
                     try:
+                        session_index = "" if read_back else self.history.session_index()
+                        if quick_qwen and session_index:
+                            session_index = session_index.replace(str(self.history.session_dir), "local session")
                         report = await self.reflector.evaluate(
                             coord_space=self.cfg.agent.coord_space,
                             goal=goal,
@@ -2051,12 +2359,16 @@ class SkyDiveRuntime:
                             action_results=burst_action_results,
                             memory=self.memory,
                             post_action_frame=post_frame,
-                            history_path=str(self.history.history_path),
+                            history_path=history_label,
                             loop_note=loop_note,
                             frame_warning=post_action_stale_note,
                             recent_visual_turns=recent_visual_turns,
-                            history_bounds=self.history.time_bounds(),
-                            session_index=self.history.session_index(),
+                            history_bounds=None if read_back or session_index else self.history.time_bounds(),
+                            session_index=session_index,
+                            **({
+                                "selection": selection, "selection_frames": tuple(evidence), "field": verify_field,
+                                "visual_result": visual_result, "number": numeric_result,
+                            } if read_back else {}),
                         )
                     except (TimeoutError, httpx.HTTPError, RuntimeError, ValueError) as exc:
                         # A verifier outage does not undo successful input. Never replay the burst.
@@ -2130,7 +2442,7 @@ class SkyDiveRuntime:
                                 step=step,
                                 memory=self.memory,
                                 recalled=recalled,
-                                history_path=str(self.history.history_path),
+                                history_path=history_label,
                                 recall_index=tool_rounds,
                             )
                         else:
@@ -2228,11 +2540,14 @@ class SkyDiveRuntime:
                     "reflection_usage": report.usage,
                 })
 
+                if (only_promised or missing_ink) and not tools_ran and (decision.task_completed or not decision.should_continue):
+                    final_status = "unverified"
+                    break
                 if decision.task_completed:
                     # If the slow model returned `task_completed=true` WITH a user-facing `say "..."` in
                     # `next_action_plan` (e.g. right after `run_bash` or `recall_history`), deliver that
                     # bubble directly to the user so the answer is never silently dropped!
-                    plan_txt = (decision.next_action_plan or "").strip()
+                    plan_txt = (pending_answer.raw if pending_answer else decision.next_action_plan or "").strip()
                     if plan_txt:
                         say_cmd = parse_action_line(plan_txt.splitlines()[0])
                         if say_cmd is not None and say_cmd.verb == "say" and say_cmd.args.get("text"):
@@ -2246,7 +2561,7 @@ class SkyDiveRuntime:
                     final_status = "completed"
                     break
                 if not decision.should_continue:
-                    final_status = "paused"
+                    final_status = "unverified" if read_back else "paused"
                     break
                 active_plan = decision.next_action_plan
 
@@ -2330,6 +2645,10 @@ class SkyDiveRuntime:
                 self._partial_requeue_task = asyncio.create_task(self.submit_partial_speech(queued, wait=False))
 
     async def aclose(self) -> None:
+        if self._model_limit_task is not None:
+            self._model_limit_task.cancel()
+            await asyncio.gather(self._model_limit_task, return_exceptions=True)
+            self._model_limit_task = None
         if self._prefill_task is not None and not self._prefill_task.done():
             self._prefill_task.cancel()
             await asyncio.gather(self._prefill_task, return_exceptions=True)

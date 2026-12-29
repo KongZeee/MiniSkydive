@@ -135,9 +135,11 @@ def save_options(fields):
             raise ValueError("url")
         connection = {k: record.pop(k) for k in ("dialect", "model", "url", "token") if k in record}
         if connection or "profileId" in fields:
+            llm = load_config(PROFILE).llm
             model_profiles.activate(
-                state, load_config(PROFILE).llm, connection, fields.get("profileId"), fields.get("profileName")
+                state, llm, connection, fields.get("profileId"), fields.get("profileName")
             )
+            model_profiles.protect_active(state, llm)
         state.update(record)
         _write_settings(state)
     return preferences()
@@ -295,8 +297,8 @@ class Client(ms.MiniSkydiveWindowsClient):
         return result
 
     def _hydrate_saved_settings_to_backend(self):
-        super()._hydrate_saved_settings_to_backend()
         saved = ms._load_saved_win_settings()
+        self._apply_saved_win_settings(model_profiles.backend_settings(saved, load_config(PROFILE).llm))
         profile = saved.get("asr_profile")
         if saved.get("asr_mode") != "local" or not profile or profile == "sensevoice-small":
             self.asr_selected = None

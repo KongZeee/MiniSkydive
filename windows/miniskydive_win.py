@@ -1936,7 +1936,9 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
             self._tick_after_id = self.root.after(40, self._ui_tick)
 
     def _hydrate_saved_settings_to_backend(self) -> None:
-        saved = _load_saved_win_settings()
+        self._apply_saved_win_settings(_load_saved_win_settings())
+
+    def _apply_saved_win_settings(self, saved: dict[str, Any]) -> None:
         if not saved:
             return
         http_base = self._http_base()
