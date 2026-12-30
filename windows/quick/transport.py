@@ -12,6 +12,7 @@ from urllib.request import Request
 
 import flow_desktop
 import guarded_ui
+import llada_live
 import miniskydive_win as ms
 import model_catalog
 import model_profiles
@@ -38,6 +39,9 @@ def preferences():
         asr_profile=cfg.asr.local_profile,
         asr_endpoint=cfg.asr.endpoint,
         asr_model=cfg.asr.model,
+        llada_enabled=False,
+        llada_url=llada_live.WEB_URL,
+        llada_playback=True,
         tts_enabled=cfg.tts.enabled,
         tts_mode=cfg.tts.mode,
         tts_voice=cfg.tts.voice,
@@ -60,6 +64,8 @@ def preferences():
     s = ms._load_saved_win_settings()
     c.update({k: s[k] for k in c if k in s})
     c["stop_on_takeover"] = c["stop_on_takeover"] is not False
+    c["llada_enabled"] = c["llada_enabled"] is True
+    c["llada_playback"] = c["llada_playback"] is True
     c["modelProfiles"] = model_profiles.options(s, cfg.llm)
     c["reasoning_effort"] = c["modelProfiles"][0]["reasoning_effort"]
     c["hasKey"] = c["modelProfiles"][0]["hasKey"]
@@ -106,8 +112,14 @@ def save_options(fields):
     p = preferences()
     allowed = (set(p) - {"zh", "displays", "hasKey", "hasAsrKey", "modelProfiles"}) | {"token", "asr_api_key"}
     record = {k: v.strip() if isinstance(v, str) else v for k, v in fields.items() if k in allowed}
-    if "stop_on_takeover" in record and type(record["stop_on_takeover"]) is not bool:
-        raise ValueError("stop_on_takeover")
+    for flag in ("stop_on_takeover", "llada_enabled", "llada_playback"):
+        if flag in record and type(record[flag]) is not bool:
+            raise ValueError(flag)
+    if record.get("llada_enabled", p.get("llada_enabled")) or record.get("llada_url"):
+        try:
+            llada_live.endpoint(record.get("llada_url", p.get("llada_url")))
+        except llada_live.LiveError as exc:
+            raise ValueError("llada") from exc
     for key in ("token", "asr_api_key"):
         if not record.get(key):
             record.pop(key, None)
@@ -184,6 +196,7 @@ class Client(ms.MiniSkydiveWindowsClient):
         return (*caps, "quick_launch_ack_v1", "quick_caption_v1") if getattr(self, "owns_backend", False) else caps
 
     flow = None
+    llada_active = False
     stop_on_takeover = True
     allow_flow = False
     allow_direct = False
@@ -349,6 +362,9 @@ class Client(ms.MiniSkydiveWindowsClient):
 
     def handle_control(self, kind, data):
         """Keep input blocked until this socket confirms the old task is quiescent."""
+        if kind == "tts.speak" and self.llada_active:
+            self._post_net("json", {"type": "tts.state", "data": {"speaking": False}})
+            return True
         if kind == "session.created":
             self.voice_hold = self.control_hold = False
             self._end_flow()

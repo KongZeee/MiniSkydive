@@ -1,5 +1,6 @@
 """MiniSkydive Quick, Windows Qt Quick front end. Started from the installation's private venv."""
 
+import asyncio
 import ctypes
 import json
 import logging
@@ -41,6 +42,7 @@ from PySide6.QtQuick import QQuickWindow
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 import guarded_ui
+import llada_live
 import local_apps
 import local_start
 import local_tasks
@@ -50,6 +52,7 @@ import task_status
 import transport
 from glass import Glass, RimProvider
 from shortcuts import ToggleShortcut, offset_for_original
+from skydive_agent.actions.windows_executor import recent_synthetic_esc
 from skydive_agent.agent.duplex import is_stop_request
 from skydive_agent.agent.quick_conversation import route
 from skydive_agent.llm.effort import describe
@@ -65,6 +68,13 @@ class Bridge(QObject):
         self.fx = Glass(self)
         self.windows = {}
         self.live = False
+        self.llada_call = None
+        self.llada_owner = False
+        self.llada_seq = -1
+        self.probing_live = False
+        self.live_escape = QTimer(self)
+        self.live_escape.setInterval(20)
+        self.live_escape.timeout.connect(self.stop_live_on_escape)
         self.client = None
         self.pending = None
         self.opening = None
@@ -138,6 +148,85 @@ class Bridge(QObject):
     def initial(self):
         return self.config
 
+    @Slot(int, str)
+    def probeLive(self, token, url):
+        zh = self.config["zh"]
+        if self.llada_call or self.probing_live or TEST:
+            self.changed.emit("live_probe", {"id": token, "text": llada_live.message("busy", zh)})
+            return
+        self.probing_live = True
+
+        def check():
+            result = asyncio.run(llada_live.probe(url.strip()))
+            if not self.closed:
+                self.incoming.emit("live_probe", {"id": token, "text": llada_live.message(result, zh)})
+
+        threading.Thread(target=check, name="Live handshake", daemon=True).start()
+
+    def toggle_llada(self):
+        if self.llada_call:
+            self.close_llada()
+            return
+        if self.hidden or self.closed or TEST:
+            return
+        zh = self.config["zh"]
+        if self.probing_live or self.live or (self.client and self.client.live_on):
+            self.changed.emit("say", llada_live.message("busy", zh))
+            return
+        if self.config.get("device_target") != "windows":
+            self.changed.emit("say", "请先选择 Windows 桌面" if zh else "Choose the Windows desktop first")
+            return
+        if self.client:
+            self.client.tts_player.stop()
+            self.client.llada_active = True
+        self.llada_seq = -1
+        self.llada_call = llada_live.LiveCall(self.config["llada_url"], self.config["llada_playback"], self.incoming)
+        self.changed.emit("llada_state", "connecting")
+        if sys.platform == "win32":
+            self.live_escape.start()
+        self.llada_call.thread.start()
+
+    def stop_live_on_escape(self):
+        # Live can run before the desktop backend (and its Esc handler) starts.
+        if self.llada_call and self.desktop.key_down(0x1B) and not recent_synthetic_esc():
+            self.action("stop")
+
+    def close_llada(self):
+        self.live_escape.stop()
+        call, self.llada_call = self.llada_call, None
+        if call:
+            self.llada_owner = False
+            call.cancel()
+            if self.client:
+                self.client.llada_active = False
+            self.changed.emit("llada_state", "")
+
+    def live_event(self, data):
+        call, generation, kind, value = data
+        if self.hidden or call is not self.llada_call or generation != call.generation:
+            return
+        if kind == "ready":
+            self.llada_seq = -1
+            self.changed.emit("llada_state", value)
+        elif kind == "caption":
+            text, final = value
+            self.changed.emit("say" if final else "answer_delta", text)
+        elif kind == "silence":
+            self.changed.emit("llada_silence", True)
+        elif kind == "error":
+            owned = self.llada_owner
+            self.close_llada()
+            if owned and (self.local_job or self.pending or self.request_started or self.draining is not None
+                          or any(t["state"] == "active" for t in self.tasks)):
+                self.interrupt()
+            self.changed.emit("say", llada_live.message(value, self.config["zh"]))
+        elif kind == "goal":
+            seq, goal = value
+            if seq <= self.llada_seq:
+                return
+            self.llada_seq = seq
+            self.dispatch(goal, delegated=True)
+
     @Slot(str, str, str, str, bool, result=str)
     def effortHint(self, dialect, endpoint, model, choice, zh):
         return describe(dialect, endpoint.strip(), model.strip(), choice, zh)
@@ -149,10 +238,14 @@ class Bridge(QObject):
                 w.hide()
             self.app.quit()
         elif kind == "stop":
+            self.close_llada()
             self.interrupt()
         elif kind in ("pause", "resume") and self.client:
             self.client.pause_task(kind == "pause")
         elif kind == "mic":
+            if self.llada_call or self.config.get("llada_enabled"):
+                self.toggle_llada()
+                return
             if self.local_job or self.opening or self.draining is not None:
                 self.interrupt(("mic", "") if not self.live else None)
                 return
@@ -214,6 +307,9 @@ class Bridge(QObject):
 
     @Slot(str, result=bool)
     def submit(self, text):
+        return self.dispatch(text, delegated=False)
+
+    def dispatch(self, text, *, delegated):
         text = text.strip()
         if not text or self.hidden or self.closed or TEST:
             return False
@@ -223,8 +319,11 @@ class Bridge(QObject):
                 self.editing(False)
                 return True
             return False
-        if is_stop_request(text):
-            self.action("stop")
+        if is_stop_request(text) or (delegated and text.strip(" 。.!！").casefold() in ("stop", "cancel", "停止当前操作")):
+            if delegated:
+                self.interrupt()
+            else:
+                self.action("stop")
             return True
         running = any(row["state"] == "active" for row in self.tasks) or self.local_job or self.request_started
         if running and self.draining is None:
@@ -235,6 +334,12 @@ class Bridge(QObject):
                 return issued
             if intent == "replace" and phrase:
                 text = phrase
+        if not delegated and self.llada_call:
+            # Discard pending speech, including an unfinished delegation, on
+            # a typed replacement. Start the next voice turn with clean state.
+            self.llada_call.cancel(restart=True)
+            self.changed.emit("llada_state", "connecting")
+        self.llada_owner = delegated
         if (
             self.local_job or self.pending or self.draining is not None or self.request_started is not None
             or self.live or any(t["state"] == "active" for t in self.tasks)
@@ -286,6 +391,8 @@ class Bridge(QObject):
 
     def interrupt(self, replacement=None):
         """Cancel first, then let only the newest request acquire the desktop."""
+        if not replacement:
+            self.llada_owner = False
         self.clear_queue()
         self.discard_choices()
         self.recent_window = None
@@ -518,6 +625,7 @@ class Bridge(QObject):
             return False
         if not self.client:
             self.client = transport.Client(self.incoming)
+            self.client.llada_active = bool(self.llada_call)
         if "dock" in self.windows:
             self.client.dock_hwnd = int(self.windows["dock"].winId())
             self.client.prior_window = self.prior_window
@@ -620,6 +728,16 @@ class Bridge(QObject):
     @Slot(str, object)
     def process(self, kind, data):
         if self.closed:
+            return
+        if kind == "llada":
+            self.live_event(data)
+            return
+        if kind == "live_probe":
+            self.probing_live = False
+        if kind == "live_state" and self.llada_call:
+            # The regular ASR channel stays off. Only Live owns the mic.
+            if data.get("on") and self.client:
+                self.client.toggle(False)
             return
         if kind == "manual_pause":
             if not self.hidden and self.tasks and self.tasks[0]["id"] == data["rowkey"] and self.tasks[0]["state"] == "active":
@@ -736,7 +854,8 @@ class Bridge(QObject):
                     self.changed.emit("restore", self.pending[1])
                     self.pending = None
                 self.changed.emit("stop", True)
-                self.changed.emit("live_state", {"on": False})
+                if not self.llada_call:
+                    self.changed.emit("live_state", {"on": False})
             if not isinstance(data, list):
                 data = [name, name]
         elif kind == "task":
@@ -838,13 +957,18 @@ class Bridge(QObject):
     @Slot("QVariantMap", result=str)
     def save(self, record):
         try:
+            if (self.llada_call or self.live or self.pending and self.pending[0] == "mic") and any(
+                k in record and record[k] != self.config.get(k)
+                for k in ("llada_enabled", "llada_url", "llada_playback", "device_target")
+            ):
+                return "busy"
             current = self.config["modelProfiles"][0]["id"]
             switching = (
                 record.get("profileId", current) != current or bool(record.get("token"))
                 or any(k in record and record[k] != self.config.get(k) for k in ("dialect", "url", "model", "reasoning_effort"))
             )
             if switching and (
-                self.live or self.pending or self.draining is not None or self.request_started is not None
+                self.live or self.llada_call or self.pending or self.draining is not None or self.request_started is not None
                 or (self.client and self.client.live_on) or any(t["state"] == "active" for t in self.tasks)
             ):
                 return "busy"
@@ -867,7 +991,8 @@ class Bridge(QObject):
             self.fx.apply(self.config["theme"])
             return ""
         except ValueError as e:
-            return {"newkey": "key", "name": "name", "duplicate": "duplicate", "vault": "vault"}.get(str(e), "format")
+            return {"newkey": "key", "name": "name", "duplicate": "duplicate", "vault": "vault",
+                    "llada": "llada"}.get(str(e), "format")
         except OSError:
             return "write"
 
@@ -922,6 +1047,7 @@ class Bridge(QObject):
         if self.closed:
             return
         self.closed = True
+        self.close_llada()
         self.focus_timer.stop()
         self.queue.clear()
         self.pending_choices = None

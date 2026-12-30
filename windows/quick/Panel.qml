@@ -65,6 +65,7 @@ Window {
         case "duplicate":return t("配置名称已存在，请换一个","That profile name is in use.")
         case "vault":return t("无法读取密钥，请重新填写","Key unavailable. Re-enter the key.")
         case "busy":return t("请先结束任务并暂停语音，再切换模型","Finish the task and pause voice first.")
+        case "llada":return t("请检查 LLaDA WebSocket 地址","Check the LLaDA WebSocket URL")
         case "write":return t("无法保存，请检查文件权限","Cannot write settings.")
         default:return t("未保存，请检查字段","Not saved. Check the fields.")
         }
@@ -100,9 +101,17 @@ Window {
         default:return t("无法连接，请检查网络或接口","Check your connection and endpoint.")
         }
     }
+    property int probeId:0
+    property bool probing:false
+    property string probeText:""
     Connections {
         target:bridge
         function onChanged(kind,v){
+            if(kind==="live_probe" && v.id===panel.probeId){
+                panel.probing=false
+                panel.probeText=v.text
+                return
+            }
             if(kind!=="models" || v.id!==panel.catalogId || !panel.fetching)return
             panel.fetching=false
             if(v.error){panel.notice=panel.catalogError(v.error);return}
@@ -140,7 +149,10 @@ Window {
         let v=ui.cfg
         loadProfile(activeProfile)
         asrKey.clear()
-        asrMode.selected=v.asr_mode==="http"?1:0
+        asrMode.selected=v.llada_enabled?2:v.asr_mode==="http"?1:0
+        liveUrl.text=v.llada_url||"ws://127.0.0.1:18884/api/conversation"
+        liveAudio.checked=v.llada_playback!==false
+        probeText=""
         asrProfile.selected=index(profiles,v.asr_profile)
         speechUrl.text=v.asr_endpoint||""; speechModel.text=v.asr_model||""
         tts.checked=v.tts_enabled;voice.text=v.tts_voice||""
@@ -167,7 +179,9 @@ Window {
             profileId:selectedProfile.id||"",profileName:profileName.text.trim(),
             dialect:protocols[protocol.selected], url:endpoint.text.trim(),model:modelName.text.trim()||"your-vision-model",
             reasoning_effort:(protocol.selected===0 || protocol.selected===3)?effortLevels[effort.selected]:"auto",
-            token:credential.text, asr_api_key:asrKey.text, asr_mode:asrMode.selected?"http":"local",
+            token:credential.text, asr_api_key:asrKey.text,
+            asr_mode:asrMode.selected===2?ui.cfg.asr_mode:asrMode.selected?"http":"local",
+            llada_enabled:asrMode.selected===2, llada_playback:liveAudio.checked,
             asr_profile:profiles[asrProfile.selected], asr_endpoint:speechUrl.text, asr_model:speechModel.text,
             tts_enabled:tts.checked,tts_mode:ttsMode.selected?"http":"native",
             tts_voice:voice.text,tts_endpoint:ttsUrl.text,tts_model:ttsModel.text,
@@ -181,6 +195,7 @@ Window {
             stop_on_takeover:takeover.checked,
             theme:themes[theme.selected],ui_language:langList[language.selected]
         }
+        if(asrMode.selected===2)rec.llada_url=liveUrl.text.trim()
         if(!rec.profileName){
             current=0;notice=saveError("name");profileName.forceActiveFocus();return
         }
@@ -632,18 +647,46 @@ Window {
                     Foot {text:panel.t("云端推理会发送屏幕画面和指令，可能产生费用。拉取列表只查询模型。","Cloud inference sends screen images and instructions and may incur fees. Fetch only requests model names.")}
                 }
                 Page {
-                    Head {text:panel.t("语音识别","Speech recognition")}
-                    Rail{id:asrMode;options:[panel.t("本地识别","On device"),panel.t("远程接口","Remote API")]}
+                    Head {text:panel.t("语音模式","Voice mode")}
+                    Rail{id:asrMode;objectName:"voiceMode";options:[panel.t("本地识别","On device"),panel.t("远程识别","Remote ASR"),"LLaDA Live"]}
+                    Head {visible:asrMode.selected===2;text:panel.t("LLaDA3.0-Live 全双工服务","LLaDA3.0-Live  ·  Full duplex")}
+                    Field {
+                        id:liveUrl;objectName:"liveUrl";visible:asrMode.selected===2
+                        placeholderText:"ws://127.0.0.1:18884/api/conversation"
+                        onTextChanged:{++panel.probeId;panel.probing=false;panel.probeText=""}
+                    }
+                    RowLayout {
+                        visible:liveUrl.visible;Layout.fillWidth:true;spacing:10
+                        Btn {
+                            objectName:"probeLive";accent:true
+                            enabled:!panel.probing && !!liveUrl.text.trim()
+                            text:panel.probing?panel.t("检测中…","Checking…"):panel.t("测试连接","Test connection")
+                            onClicked:{panel.probing=true;panel.probeText="";bridge.probeLive(++panel.probeId,liveUrl.text)}
+                        }
+                        Foot {objectName:"liveProbeResult";text:panel.probeText||panel.t("仅测试握手，不开麦、不截图。","Handshake only. No mic or screenshots.")}
+                    }
+                    Toggle {
+                        id:liveAudio;objectName:"livePlayback"
+                        visible:liveUrl.visible && liveUrl.text.trim().endsWith("/api/conversation")
+                        text:panel.t("播放 Live 语音回复","Play Live voice replies")
+                    }
+                    Foot {
+                        visible:liveUrl.visible
+                        text:liveAudio.visible?
+                            panel.t("建议戴耳机。保存后点击悬浮条麦克风，语音会持续发给 Live 服务。只有完整任务才交给所选的桌面模型。","Use headphones. Save and tap the mic to stream speech to Live. Only complete tasks go to your desktop agent."):
+                            panel.t("Thinker 地址通常为 ws://127.0.0.1:18777。仅提供文字和任务委派，需在服务端启用 gui 提示词。","Thinker typically uses ws://127.0.0.1:18777. Text and delegation only. Enable the gui preset on the server.")
+                    }
+                    Foot {visible:liveUrl.visible;text:panel.t("只连接可信服务。它可以发出电脑操作指令。普通对话不会暂停操作，按 Esc 可停止任务并关闭 Live。","Use a trusted server. It can issue desktop actions. Conversation leaves tasks running. Esc stops the task and Live.")}
                     Head {visible:!asrMode.selected;text:panel.t("本地语音模型","On-device model")}
                     Rail {id:asrProfile;visible:!asrMode.selected;options:["SenseVoice","Paraformer","Whisper"]}
                     Foot {visible:!asrMode.selected;text:panel.t("已内置 SenseVoice。其他模型首次使用时会下载。实时接口由模型直接处理语音。","SenseVoice is included. Other local models download on first use. Live APIs process audio directly.")}
-                    Field {id:speechUrl;visible:!!asrMode.selected;placeholderText:panel.t("语音识别接口地址","Transcription endpoint")}
-                    Field {id:speechModel;visible:!!asrMode.selected;placeholderText:panel.t("识别模型","ASR model")}
-                    Field {id:asrKey;visible:!!asrMode.selected;echoMode:TextInput.Password;placeholderText:ui.cfg.hasAsrKey?panel.t("已保存 · 留空保留","Saved · leave blank to keep"):"API Key"}
-                    Toggle{id:tts;text:panel.t("朗读回复","Read replies aloud")}
-                    Rail {id:ttsMode;visible:tts.checked;options:[panel.t("系统语音","System voice"),"HTTP"]}
-                    Field{id:voice;visible:tts.checked;placeholderText:panel.t("音色名称，留空使用默认值","Voice name (optional)")}
-                    Field{id:ttsUrl;visible:tts.checked && ttsMode.selected===1;placeholderText:panel.t("语音合成接口","Speech endpoint")}
+                    Field {id:speechUrl;visible:asrMode.selected===1;placeholderText:panel.t("语音识别接口地址","Transcription endpoint")}
+                    Field {id:speechModel;visible:asrMode.selected===1;placeholderText:panel.t("识别模型","ASR model")}
+                    Field {id:asrKey;visible:asrMode.selected===1;echoMode:TextInput.Password;placeholderText:ui.cfg.hasAsrKey?panel.t("已保存 · 留空保留","Saved · leave blank to keep"):"API Key"}
+                    Toggle{id:tts;visible:!liveUrl.visible;text:panel.t("朗读回复","Read replies aloud")}
+                    Rail {id:ttsMode;visible:tts.visible && tts.checked;options:[panel.t("系统语音","System voice"),"HTTP"]}
+                    Field{id:voice;visible:ttsMode.visible;placeholderText:panel.t("音色名称，留空使用默认值","Voice name (optional)")}
+                    Field{id:ttsUrl;visible:ttsMode.visible && ttsMode.selected===1;placeholderText:panel.t("语音合成接口","Speech endpoint")}
                     Field{id:ttsModel;visible:ttsUrl.visible;placeholderText:panel.t("语音合成模型","Speech model")}
                 }
                 Page {

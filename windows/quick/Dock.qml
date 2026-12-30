@@ -20,6 +20,7 @@ Window {
     property bool handingOff: false
     property bool busy: pending || taskBusy || handingOff || hearing
     property bool live: false
+    property string liveMode: ""
     property bool hearing: false
     property bool transcribing: false
     property string voiceDraft: ""
@@ -141,6 +142,11 @@ Window {
         function onChanged(kind,v) {
             switch(kind){
             case "system_light":dock.systemLight=v;break
+            case "llada_state":
+                dock.liveMode=String(v);dock.live=!!v;dock.hearing=dock.transcribing=false
+                if(!v && dock.partialText)dock.dismissAnswer()
+                break
+            case "llada_silence":if(dock.partialText)dock.dismissAnswer();break
             case "live_state": dock.live=!!v.on; dock.hearing=dock.transcribing=false;dock.voiceDraft="";break
             case "draft": if(dock.live)dock.voiceDraft=String(v);break
             case "handoff":dock.handingOff=v;if(v)dock.dismissAnswer();break
@@ -351,14 +357,14 @@ Window {
             GlassInk {
                 id:prompt; x:-4; chinese:dock.cn
                 key:dock.glass?(dock.live?"bar_placeholder":"bar_placeholder_paused"):""
-                visible:dock.glass && !dock.busy && !entry.activeFocus && !entry.displayText.length &&
+                visible:dock.glass && !dock.liveMode && !dock.busy && !entry.activeFocus && !entry.displayText.length &&
                         !entry.preeditText.length && width<=parent.width+8 && status===Image.Ready
                 MouseArea {anchors.fill:parent;cursorShape:Qt.IBeamCursor;onClicked:entry.forceActiveFocus()}
             }
             Text {
                 objectName:"phaseLabel"
                 visible:!prompt.visible && !entry.displayText.length && !entry.preeditText.length &&
-                        (dock.busy || !dock.glass || !entry.activeFocus)
+                        (dock.busy || !!dock.liveMode || !dock.glass || !entry.activeFocus)
                 anchors.fill:parent;verticalAlignment:Text.AlignVCenter
                 anchors.leftMargin:dock.busy && entry.activeFocus ? 4 : 0
                 layer.enabled:dock.clearMaterial && visible
@@ -367,6 +373,9 @@ Window {
                 elide:dock.hearing && dock.voiceDraft.length ? Text.ElideLeft : Text.ElideRight
                 textFormat:Text.PlainText
                 text:dock.busy?dock.phaseText()+(dock.queued?dock.t("  排队 ","  Queued ")+dock.queued:""):
+                     dock.liveMode==="connecting"?dock.t("正在连接 LLaDA Live…","Connecting to LLaDA Live…"):
+                     dock.liveMode==="thinker"?dock.t("Live · 正在听，文字回复","Live · Listening, text replies"):
+                     dock.liveMode==="web"?dock.t("Live · 正在听，随时可以改口","Live · Listening, interrupt anytime"):
                      dock.glass?(dock.live ? dock.t("向 MiniSkydive 提问，或直接说话…","Ask MiniSkydive, or just speak…"):
                         dock.t("语音已暂停，仍可输入指令…","Voice paused. Type a request…")):
                      dock.hearing?dock.t("正在听…","Listening…"):

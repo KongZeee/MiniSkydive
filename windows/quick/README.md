@@ -2,6 +2,10 @@
 
 可选的 Windows 前端，沿用原有 Python 后端、WebSocket 协议、模型和本机设置。Qt Quick 使用 Direct3D 11 渲染声波、点击波纹和 AI 光标。Windows 11 开启透明效果后，悬浮条可使用原有的 Windows Composition 玻璃折射层。
 
+## LLaDA3.0-Live 全双工语音
+
+在「设置 → 语音 → LLaDA Live」接入独立语音服务。可在执行桌面任务时交谈、打断语音和改口。默认沿用原语音模式，点击测试连接不会开启麦克风。部署、端口转发和测试方法见 [Windows 接入指南](LLADA_LIVE.md)。
+
 ## 从源码运行
 
 在本分支的仓库根目录执行以下 PowerShell 命令。已有原版虚拟环境时可跳过第一行。安装需要 64 位 Windows 和 Python 3.11 或 3.12。
