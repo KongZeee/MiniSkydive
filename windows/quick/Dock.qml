@@ -21,6 +21,7 @@ Window {
     property bool busy: pending || taskBusy || handingOff || hearing
     property bool live: false
     property string liveMode: ""
+    property bool speechHold: false
     property bool hearing: false
     property bool transcribing: false
     property string voiceDraft: ""
@@ -144,8 +145,10 @@ Window {
             case "system_light":dock.systemLight=v;break
             case "llada_state":
                 dock.liveMode=String(v);dock.live=!!v;dock.hearing=dock.transcribing=false
+                if(!v)dock.speechHold=false
                 if(!v && dock.partialText)dock.dismissAnswer()
                 break
+            case "speech_hold":dock.speechHold=!!v;break
             case "llada_silence":if(dock.partialText)dock.dismissAnswer();break
             case "live_state": dock.live=!!v.on; dock.hearing=dock.transcribing=false;dock.voiceDraft="";break
             case "draft": if(dock.live)dock.voiceDraft=String(v);break
@@ -372,7 +375,8 @@ Window {
                 font:entry.font;color:dock.busy||dock.live?dock.accent:dock.sub
                 elide:dock.hearing && dock.voiceDraft.length ? Text.ElideLeft : Text.ElideRight
                 textFormat:Text.PlainText
-                text:dock.busy?dock.phaseText()+(dock.queued?dock.t("  排队 ","  Queued ")+dock.queued:""):
+                text:dock.speechHold && dock.busy?dock.t("操作已暂停，正在听你说…","Actions paused · Listening…"):
+                     dock.busy?dock.phaseText()+(dock.queued?dock.t("  排队 ","  Queued ")+dock.queued:""):
                      dock.liveMode==="connecting"?dock.t("正在连接 LLaDA Live…","Connecting to LLaDA Live…"):
                      dock.liveMode==="thinker"?dock.t("Live · 正在听，文字回复","Live · Listening, text replies"):
                      dock.liveMode==="web"?dock.t("Live · 正在听，随时可以改口","Live · Listening, interrupt anytime"):

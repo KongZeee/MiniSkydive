@@ -5,23 +5,37 @@ import base64
 import binascii
 import json
 import logging
+import re
 import threading
 from contextlib import asynccontextmanager
 from urllib.parse import urlsplit
 
-import httpx
 import websockets
+
+if __package__:
+    from .speech_gate import LocalStop, SpeechDetector, SpeechGate
+else:
+    from speech_gate import LocalStop, SpeechDetector, SpeechGate
+
+__all__ = ["Conversation", "LiveCall", "LiveError", "LocalStop", "SpeechGate", "endpoint", "message", "probe"]
 
 WEB_URL = "ws://127.0.0.1:18884/api/conversation"
 THINKER_URL = "ws://127.0.0.1:18777"
 SAMPLES = 6400
 FRAME_BYTES = SAMPLES * 4
-GUI_PROMPT = (
-    "你是一个全双工语音助手。倾听用户并自然交谈，普通问答、简短附和不需要操作电脑。"
-    "仅当用户明确要求操作电脑时，用 <delegation>完整任务</delegation> 委派。"
-    "改口时保留仍然有效的要求，给出修正后的完整目标，避免重复已完成的动作。"
-    "要求停止电脑操作时委派“停止”。区分草稿与发送，不能替用户确认。没有执行回执时不要宣称任务成功。"
+_HALT_REPLY = re.compile(
+    r"(?:好的?|明白|收到|可以)?[，, ]*(?:我会?|已(?:经)?)?先?(?:停下来|停下|停止|暂停|取消)"
+    r"(?:了|一下)?(?:当前|正在进行的)?(?:电脑)?(?:操作|任务|执行)?(?:了)?[。！! ]*"
 )
+GUI_PROMPT = """你是一个实时全双工语音助手，能够在说话时持续聆听，区分用户的简短附和与真正打断，并在被打断时停止当前回答、听取新的要求。
+
+你叫“LLaDA-Live”，也可以称为“LLaDA”，是蚂蚁集团打造的人工智能助手。
+
+对于日常对话、讲故事和普通问答，直接回答。回复使用自然连贯的口语表达，不使用换行、编号列表、markdown 等特殊格式符号。
+
+当用户请你操作电脑、手机和应用、查看屏幕、搜索资料或处理文件时，必须交给后台执行。用户可能临时改口。结合上下文保留原动作和有效的条件，只委派更正后的完整任务。准确还原位置、应用名、文件名和指定文字，区分草稿与发送。不要编造操作结果或声称已经完成。
+
+需要执行的操作，用与用户一致的语言向后台发出简明、可执行的自然语言指令。直接输出 <delegation>委派指令</delegation>，不加开场白、口头确认或其他说明。"""
 
 
 class LiveError(Exception):
@@ -84,18 +98,9 @@ async def connection(url):
     addr = endpoint(url)
     web = addr.path.endswith("/api/conversation")
     origin = ("https://" if addr.scheme == "wss" else "http://") + addr.netloc
-    start = {"type": "start"}
+    start = {"type": "start", "system_prompt": GUI_PROMPT}
     if web:
-        status = origin + addr.path.rsplit("/", 1)[0] + "/status"
-        async with httpx.AsyncClient(trust_env=False, timeout=6) as client:
-            response = await client.get(status)
-            prompt = None
-            if response.status_code != 404:
-                response.raise_for_status()
-                presets = response.json().get("system_prompt_presets") or {}
-                prompt = presets.get("gui")
         start.update(
-            system_prompt=prompt if isinstance(prompt, str) and prompt.strip() else GUI_PROMPT,
             chunk_ms=400, delegation_mode="preview", input_mode="mic", capture_rate=16000,
             catch_up=False, silence_auto=True, silence_gate=True, silence_auto_min_db=-42,
         )
@@ -141,20 +146,29 @@ def delegation(event):
     return goal if len(goal) <= 8192 else ""
 
 
-async def microphone():
+async def microphone(on_edge=None):
     """PortAudio callback only enqueues PCM. Never block capture on network or UI work."""
     import numpy as np
     import sounddevice as sd
 
     loop = asyncio.get_running_loop()
     frames = asyncio.Queue(maxsize=5)
+    pending = bytearray()
+    detector = SpeechDetector()
     overflow = asyncio.Event()
 
     def put(data, failed):
-        if failed or frames.full():
+        if failed or frames.full() or len(data) != rate // 50 * 4:
             overflow.set()
-        else:
-            frames.put_nowait(data)
+            return
+        if on_edge:
+            edge = detector.feed(np.frombuffer(data, dtype="<f4"))
+            if edge:
+                on_edge(edge)
+        pending.extend(data)
+        if len(pending) == rate * 2 // 5 * 4:
+            frames.put_nowait(bytes(pending))
+            pending.clear()
 
     def callback(data, count, timing, status):
         loop.call_soon_threadsafe(put, bytes(data), bool(status))
@@ -162,7 +176,7 @@ async def microphone():
     for rate in (16000, 48000, 44100):
         try:
             device = sd.RawInputStream(
-                channels=1, samplerate=rate, dtype="float32", blocksize=rate * 2 // 5, callback=callback,
+                channels=1, samplerate=rate, dtype="float32", blocksize=rate // 50, latency="low", callback=callback,
             )
             break
         except sd.PortAudioError:
@@ -231,6 +245,75 @@ class Conversation:
         self.sent = 0
         self.epoch = 0
         self.caption = ""
+        self.speaking = self.pending_speech = self.ignore = self.muted = False
+        self.first_seq = 0
+        self.last_seq = -1
+        self.revision = 0
+        self.decision_is_fresh = False
+        self.socket = None
+
+    def voice(self, edge):
+        if edge == "on":
+            if not self.pending_speech or self.decision_is_fresh:
+                self.emit("onset", None)
+            self.speaking = self.pending_speech = True
+            self.ignore = False
+            self.first_seq = self.sent
+            self.mute()
+        else:
+            self.speaking = False
+            self.last_seq = max(self.first_seq, self.sent - 1)
+
+    def mute(self):
+        self.caption = ""
+        self.decision_is_fresh = False
+        self.revision += 1
+        self.muted = True
+
+    def cut(self):
+        """Keep the socket and caches, but accept no more replies until the next fresh utterance."""
+        self.mute()
+        self.ignore = True
+        self.pending_speech = False
+        if self.socket:
+            asyncio.create_task(self._quiet_server(self.socket))
+
+    @staticmethod
+    async def _quiet_server(ws):
+        try:
+            await asyncio.wait_for(ws.send('{"type":"interrupt"}'), 1)
+        except (TimeoutError, websockets.ConnectionClosed, OSError):
+            pass
+
+    def decide(self, event, seq, web):
+        # A buffered result for the previous turn can arrive after a local onset.
+        # Do not let it unpause anything, including the speaker.
+        self.decision_is_fresh = False
+        if self.ignore or self.speaking or seq < max(self.first_seq, self.last_seq):
+            return
+        if event.get("state") in ("listen", "silence"):
+            if self.caption:
+                self.emit("caption", (self.caption, True))
+                self.text({"turn_eos": True})
+            self.check_timeout(seq)
+            return
+        if event.get("protocol_errors") or event.get("state") not in ("response", "backchannel"):
+            self.check_timeout(seq)
+            return
+        self.decision_is_fresh = True
+        self.muted = False
+        if goal := delegation(event):
+            self.pending_speech = False
+            self.emit("goal", (seq, goal))
+        if not web:
+            self.text(event)
+        self.check_timeout(seq)
+
+    def check_timeout(self, seq):
+        if self.pending_speech and seq - self.last_seq > 13:
+            self.pending_speech = False
+            self.ignore = True
+            self.emit("unclear", None)
 
     async def send(self, ws, source):
         try:
@@ -247,9 +330,20 @@ class Conversation:
     def text(self, event):
         delta = event.get("text")
         if isinstance(delta, str) and delta:
+            if self.pending_speech:
+                self.last_seq = self.seq
             self.caption = (self.caption + delta)[-1800:]
             self.emit("caption", (self.caption, bool(event.get("turn_eos"))))
         if event.get("turn_eos"):
+            if self.pending_speech and self.caption:
+                self.pending_speech = False
+                # A spoken acknowledgement of stopping must never *resume* the
+                # previous operation. Captions still cannot start any action.
+                if _HALT_REPLY.fullmatch(self.caption.strip()):
+                    self.ignore = True
+                    self.emit("halt", None)
+                else:
+                    self.emit("conversation", None)
             self.caption = ""
 
     def receive_event(self, event, web):
@@ -265,16 +359,8 @@ class Conversation:
             if seq <= self.seq:
                 return
             self.seq = seq
-            if event.get("state") in ("listen", "silence"):
-                if self.caption:
-                    self.emit("caption", (self.caption, True))
-                    self.caption = ""
-                return
-            if not web and not event.get("protocol_errors"):
-                self.text(event)
-            if goal := delegation(event):
-                self.emit("goal", (seq, goal))
-        elif web and kind == "text":
+            self.decide(event, seq, web)
+        elif web and kind == "text" and not self.ignore and (self.decision_is_fresh or not self.muted):
             self.text(event)
         elif web and kind == "cancel_audio":
             epoch = event.get("epoch")
@@ -288,7 +374,7 @@ class Conversation:
             if isinstance(packet, dict) and packet.get("type") == "audio":
                 if self.audio.full():
                     raise LiveError("slow")
-                self.audio.put_nowait(packet)
+                self.audio.put_nowait((packet, self.revision, self.muted))
         # Gateway 'task' events mirror the decision and are deliberately ignored.
 
     async def receive(self, ws, web):
@@ -299,7 +385,7 @@ class Conversation:
     async def play(self, ws):
         try:
             while True:
-                packet = await self.audio.get()
+                packet, revision, muted = await self.audio.get()
                 epoch = packet.get("epoch")
                 if type(epoch) is not int:
                     raise LiveError("protocol")
@@ -314,7 +400,7 @@ class Conversation:
                 except (KeyError, TypeError, binascii.Error) as exc:
                     raise LiveError("protocol") from exc
                 for i in range(0, len(data), 1920):
-                    if epoch < self.epoch:
+                    if epoch < self.epoch or revision != self.revision or muted:
                         break
                     part = data[i:i+1920]
                     if self.audible:
@@ -335,14 +421,17 @@ class Conversation:
 
     async def run(self, url, source=microphone):
         async with connection(url) as (ws, web):
+            self.socket = ws if web else None
             self.emit("ready", "web" if web else "thinker")
+            capture = microphone(self.voice) if source is microphone else source()
             jobs = [asyncio.create_task(coro) for coro in
-                    (self.send(ws, source()), self.receive(ws, web), self.play(ws))]
+                    (self.send(ws, capture), self.receive(ws, web), self.play(ws))]
             try:
                 done, _ = await asyncio.wait(jobs, return_when=asyncio.FIRST_COMPLETED)
                 for job in done:
                     job.result()
             finally:
+                self.socket = None
                 for job in jobs:
                     job.cancel()
                 await asyncio.gather(*jobs, return_exceptions=True)
@@ -351,10 +440,13 @@ class Conversation:
 class LiveCall:
     """One microphone owner. Late Qt events cannot escape the call that generated them."""
 
-    def __init__(self, url, audible, signal):
+    def __init__(self, url, audible, signal, gate=None):
         self.url, self.audible, self.signal = url, audible, signal
         self.closed = threading.Event()
         self.generation = 0
+        self.gate = gate
+        self.stream = None
+        self.cutting = False
         self.loop = self.job = None
         self._lock = threading.Lock()
         self._ended = False
@@ -362,6 +454,23 @@ class LiveCall:
 
     def _new_thread(self):
         return threading.Thread(target=self.worker, name="LLaDA-Live", daemon=True)
+
+    def cut(self):
+        """Invalidate queued replies immediately. Keep the warmed-up Thinker and Talker."""
+        with self._lock:
+            if self.closed.is_set() or self._ended or self.stream is None:
+                return
+            self.cutting = True
+            stream = self.stream
+
+            def interrupt():
+                stream.cut()
+                self.cutting = False
+
+            try:
+                self.loop.call_soon_threadsafe(interrupt)
+            except RuntimeError:
+                self.cutting = False
 
     def cancel(self, *, restart=False):
         with self._lock:
@@ -387,14 +496,23 @@ class LiveCall:
             generation = self.generation
 
             def notify(kind, data, token=generation):
-                if not self.closed.is_set() and self.generation == token:
-                    self.signal.emit("llada", (self, token, kind, data))
+                with self._lock:
+                    if self.closed.is_set() or self.generation != token:
+                        return
+                    event = (self, token, kind, data)
+                    if self.gate and kind not in ("ready", "error"):
+                        if self.cutting:
+                            return
+                        turn = self.gate.hold() if kind == "onset" else self.gate.turn
+                        event += (turn,)
+                self.signal.emit("llada", event)
 
             async def run(token=generation, emit=notify):
                 with self._lock:
                     self.loop, self.job = asyncio.get_running_loop(), asyncio.current_task()
+                    self.stream = Conversation(emit, audible=self.audible)
                 if not self.closed.is_set() and self.generation == token:
-                    await Conversation(emit, audible=self.audible).run(self.url)
+                    await self.stream.run(self.url)
 
             try:
                 asyncio.run(run())

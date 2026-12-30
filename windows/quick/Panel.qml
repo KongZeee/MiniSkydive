@@ -152,6 +152,7 @@ Window {
         asrMode.selected=v.llada_enabled?2:v.asr_mode==="http"?1:0
         liveUrl.text=v.llada_url||"ws://127.0.0.1:18884/api/conversation"
         liveAudio.checked=v.llada_playback!==false
+        liveVision.checked=v.llada_vision===true
         probeText=""
         asrProfile.selected=index(profiles,v.asr_profile)
         speechUrl.text=v.asr_endpoint||""; speechModel.text=v.asr_model||""
@@ -181,7 +182,7 @@ Window {
             reasoning_effort:(protocol.selected===0 || protocol.selected===3)?effortLevels[effort.selected]:"auto",
             token:credential.text, asr_api_key:asrKey.text,
             asr_mode:asrMode.selected===2?ui.cfg.asr_mode:asrMode.selected?"http":"local",
-            llada_enabled:asrMode.selected===2, llada_playback:liveAudio.checked,
+            llada_enabled:asrMode.selected===2, llada_playback:liveAudio.checked, llada_vision:liveVision.checked,
             asr_profile:profiles[asrProfile.selected], asr_endpoint:speechUrl.text, asr_model:speechModel.text,
             tts_enabled:tts.checked,tts_mode:ttsMode.selected?"http":"native",
             tts_voice:voice.text,tts_endpoint:ttsUrl.text,tts_model:ttsModel.text,
@@ -676,7 +677,10 @@ Window {
                             panel.t("建议戴耳机。保存后点击悬浮条麦克风，语音会持续发给 Live 服务。只有完整任务才交给所选的桌面模型。","Use headphones. Save and tap the mic to stream speech to Live. Only complete tasks go to your desktop agent."):
                             panel.t("Thinker 地址通常为 ws://127.0.0.1:18777。仅提供文字和任务委派，需在服务端启用 gui 提示词。","Thinker typically uses ws://127.0.0.1:18777. Text and delegation only. Enable the gui preset on the server.")
                     }
-                    Foot {visible:liveUrl.visible;text:panel.t("只连接可信服务。它可以发出电脑操作指令。普通对话不会暂停操作，按 Esc 可停止任务并关闭 Live。","Use a trusted server. It can issue desktop actions. Conversation leaves tasks running. Esc stops the task and Live.")}
+                    Toggle {id:liveVision;objectName:"liveVision";visible:liveUrl.visible
+                        text:panel.t("开口时预处理画面 · 仅本机 Agent-Venus","Start vision on speech · local Agent-Venus only")}
+                    Foot {visible:liveUrl.visible && liveVision.checked;text:panel.t("空闲时开口会向本机 Agent-Venus 发送一帧画面，包括普通聊天。执行前重新核对。","While idle, sends one frame to local Agent-Venus when you speak, even during chat. Actions use a fresh frame.")}
+                    Foot {visible:liveUrl.visible;text:panel.t("只连接可信服务。开口会暂停待执行的动作，普通对话结束后继续。按 Esc 停止任务并关闭 Live。","Use a trusted service. Speech pauses pending actions. Chat resumes them. Esc stops the task and Live.")}
                     Head {visible:!asrMode.selected;text:panel.t("本地语音模型","On-device model")}
                     Rail {id:asrProfile;visible:!asrMode.selected;options:["SenseVoice","Paraformer","Whisper"]}
                     Foot {visible:!asrMode.selected;text:panel.t("已内置 SenseVoice。其他模型首次使用时会下载。实时接口由模型直接处理语音。","SenseVoice is included. Other local models download on first use. Live APIs process audio directly.")}

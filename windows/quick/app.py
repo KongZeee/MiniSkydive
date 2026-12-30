@@ -69,6 +69,7 @@ class Bridge(QObject):
         self.windows = {}
         self.live = False
         self.llada_call = None
+        self.speech_gate = llada_live.SpeechGate()
         self.llada_owner = False
         self.llada_seq = -1
         self.probing_live = False
@@ -176,11 +177,21 @@ class Bridge(QObject):
         if self.config.get("device_target") != "windows":
             self.changed.emit("say", "请先选择 Windows 桌面" if zh else "Choose the Windows desktop first")
             return
+        warm = (self.config.get("dialect") in ("deepseek", "qwen4")
+                and self.config.get("model") not in (None, "", "your-vision-model"))
+        if warm and not self.client:
+            self.client = transport.Client(self.incoming)
         if self.client:
             self.client.tts_player.stop()
             self.client.llada_active = True
+            self.client.speech_gate = self.speech_gate
+            if self.session:
+                self.client.live_control(False)
+            elif warm:
+                self.client.start()
         self.llada_seq = -1
-        self.llada_call = llada_live.LiveCall(self.config["llada_url"], self.config["llada_playback"], self.incoming)
+        self.llada_call = llada_live.LiveCall(self.config["llada_url"], self.config["llada_playback"], self.incoming,
+                                              self.speech_gate)
         self.changed.emit("llada_state", "connecting")
         if sys.platform == "win32":
             self.live_escape.start()
@@ -191,34 +202,62 @@ class Bridge(QObject):
         if self.llada_call and self.desktop.key_down(0x1B) and not recent_synthetic_esc():
             self.action("stop")
 
-    def close_llada(self):
+    def close_llada(self, *, stopping=False):
         self.live_escape.stop()
         call, self.llada_call = self.llada_call, None
         if call:
             self.llada_owner = False
             call.cancel()
+            if self.speech_gate.blocked and not stopping and not self.closed:
+                self.interrupt()
+            self.speech_gate.invalidate()
             if self.client:
                 self.client.llada_active = False
+                if self.session:
+                    self.client.live_control(False)
             self.changed.emit("llada_state", "")
 
+    def release_speech(self, turn):
+        if self.speech_gate.release(turn):
+            if self.client and self.session:
+                self.client.live_control(False)
+            self.changed.emit("speech_hold", False)
+            self.retry_pending()
+
     def live_event(self, data):
-        call, generation, kind, value = data
+        call, generation, kind, value, *stamp = data
         if self.hidden or call is not self.llada_call or generation != call.generation:
+            return
+        turn = stamp[0] if stamp else self.speech_gate.turn
+        if turn != self.speech_gate.turn:
             return
         if kind == "ready":
             self.llada_seq = -1
             self.changed.emit("llada_state", value)
+        elif kind == "onset":
+            if self.client and self.session:
+                self.client.live_control(True)
+            self.changed.emit("speech_hold", True)
+            self.changed.emit("llada_silence", True)
+        elif kind == "conversation":
+            self.release_speech(turn)
+        elif kind in ("unclear", "halt"):
+            if self.speech_gate.blocked:
+                self.interrupt()
+                self.release_speech(turn)
+                if kind == "unclear":
+                    self.process("unclear", True)
         elif kind == "caption":
             text, final = value
             self.changed.emit("say" if final else "answer_delta", text)
         elif kind == "silence":
             self.changed.emit("llada_silence", True)
         elif kind == "error":
-            owned = self.llada_owner
-            self.close_llada()
+            owned = self.llada_owner or self.speech_gate.blocked
             if owned and (self.local_job or self.pending or self.request_started or self.draining is not None
                           or any(t["state"] == "active" for t in self.tasks)):
                 self.interrupt()
+            self.close_llada(stopping=True)
             self.changed.emit("say", llada_live.message(value, self.config["zh"]))
         elif kind == "goal":
             seq, goal = value
@@ -226,6 +265,7 @@ class Bridge(QObject):
                 return
             self.llada_seq = seq
             self.dispatch(goal, delegated=True)
+            self.release_speech(turn)
 
     @Slot(str, str, str, str, bool, result=str)
     def effortHint(self, dialect, endpoint, model, choice, zh):
@@ -238,8 +278,8 @@ class Bridge(QObject):
                 w.hide()
             self.app.quit()
         elif kind == "stop":
-            self.close_llada()
             self.interrupt()
+            self.close_llada(stopping=True)
         elif kind in ("pause", "resume") and self.client:
             self.client.pause_task(kind == "pause")
         elif kind == "mic":
@@ -319,7 +359,9 @@ class Bridge(QObject):
                 self.editing(False)
                 return True
             return False
-        if is_stop_request(text) or (delegated and text.strip(" 。.!！").casefold() in ("stop", "cancel", "停止当前操作")):
+        if is_stop_request(text) or (delegated and text.strip(" 。.!！").casefold() in (
+            "停止当前操作", "停止电脑操作", "暂停当前操作", "暂停电脑操作", "停止当前电脑操作", "取消当前操作",
+        )):
             if delegated:
                 self.interrupt()
             else:
@@ -334,18 +376,24 @@ class Bridge(QObject):
                 return issued
             if intent == "replace" and phrase:
                 text = phrase
-        if not delegated and self.llada_call:
-            # Discard pending speech, including an unfinished delegation, on
-            # a typed replacement. Start the next voice turn with clean state.
-            self.llada_call.cancel(restart=True)
-            self.changed.emit("llada_state", "connecting")
+        typed = not delegated and self.llada_call is not None
+        if typed:
+            self.llada_call.cut()
         self.llada_owner = delegated
         if (
             self.local_job or self.pending or self.draining is not None or self.request_started is not None
             or self.live or any(t["state"] == "active" for t in self.tasks)
         ):
-            return self.interrupt(("text", text))
-        return self.request("text", text)
+            issued = self.interrupt(("text", text))
+        else:
+            issued = self.request("text", text)
+        if typed:
+            self.speech_gate.invalidate()
+            self.changed.emit("speech_hold", False)
+            self.changed.emit("llada_silence", True)
+            if self.client and self.session:
+                self.client.live_control(False)
+        return issued
 
     def aside(self, intent, phrase):
         zh = self.config["zh"]
@@ -500,7 +548,7 @@ class Bridge(QObject):
         started = time.perf_counter_ns()
         dock = int(self.windows["dock"].winId()) if selections else None
         key = previous or f"local/{started}"
-        cancel = threading.Event()
+        cancel = llada_live.LocalStop(self.speech_gate)
         self.local_job = (key, cancel)
         if self.client:
             self.client.tts_player.stop()
@@ -614,6 +662,7 @@ class Bridge(QObject):
             ):
                 opening = local_start.parse(text, websites=self.config.get("local_web_commands") is True)
                 if opening:
+                    opening.cancel = llada_live.LocalStop(self.speech_gate)
                     opening.stop_on_takeover = self.config.get("stop_on_takeover") is not False
                 if opening and opening.labels:
                     return self.open_local(text, selections=opening)
@@ -626,6 +675,7 @@ class Bridge(QObject):
         if not self.client:
             self.client = transport.Client(self.incoming)
             self.client.llada_active = bool(self.llada_call)
+            self.client.speech_gate = self.speech_gate
         if "dock" in self.windows:
             self.client.dock_hwnd = int(self.windows["dock"].winId())
             self.client.prior_window = self.prior_window
@@ -698,6 +748,8 @@ class Bridge(QObject):
         self.process("say", note)
 
     def retry_pending(self):
+        if self.speech_gate.blocked:
+            return
         if self.opening:
             if not self.opening.anchor or not self.session or not self.client or self.client.out_queue is None:
                 return
@@ -959,7 +1011,7 @@ class Bridge(QObject):
         try:
             if (self.llada_call or self.live or self.pending and self.pending[0] == "mic") and any(
                 k in record and record[k] != self.config.get(k)
-                for k in ("llada_enabled", "llada_url", "llada_playback", "device_target")
+                for k in ("llada_enabled", "llada_url", "llada_playback", "llada_vision", "device_target")
             ):
                 return "busy"
             current = self.config["modelProfiles"][0]["id"]

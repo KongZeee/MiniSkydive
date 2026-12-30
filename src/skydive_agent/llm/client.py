@@ -665,6 +665,28 @@ class UnifiedDualModeLLM:
             usage=usage,
         )
 
+    async def warm_live_frame(self, frame) -> None:
+        """Encode a local speech-time frame. Never consume the generated token as an action."""
+        from ..agent.live_vision import local_venus
+        from ..agent.quick_plan import QUICK_SYSTEM
+
+        if not local_venus(self.cfg):
+            return
+        await self._ensure_dedup_probe(overlap=True)
+        if not local_venus(self.cfg):
+            return
+        messages = [
+            {"role": "system", "content": QUICK_SYSTEM},
+            {"role": "user", "content": [{"type": "image_url", "image_url": {"url": frame.data_url()}}]},
+        ]
+        payload = self.build_fast_action_payload(messages)
+        payload.pop("stream_options", None)
+        payload["stream"] = False
+        payload["max_completion_tokens" if "max_completion_tokens" in payload else "max_tokens"] = 1
+        response = await self._client.post(self._endpoint(), headers=self._headers(), json=payload,
+                                           follow_redirects=False, timeout=4)
+        response.raise_for_status()
+
     async def prefill_cache(self, messages: list[dict[str, Any]]) -> float:
         """Warm-up prefill request (max_tokens=1) to populate GPU KV cache after a window rollover.
 

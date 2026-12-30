@@ -38,6 +38,7 @@ from ..actions.executor import (
 )
 from ..actions.parser import match_instant_clear, match_instant_partial_prep
 from ..agent.duplex import LocalEndpoint, is_stop_request, recheck_short_stop
+from ..agent.live_vision import LiveVision
 from ..agent.quick_conversation import Aside, route
 from ..agent.quick_flow import resolve_correction
 from ..agent.runtime import SkyDiveRuntime, _OVERLAY_VERBS
@@ -713,6 +714,7 @@ class SkydiveAppSession:
 
         self._task_serial: int = 0
         self._active_task_id: str | None = None
+        self._quick_speaking = False
         self._tasks: dict[str, dict[str, Any]] = {}
         self._pending_asr_elapsed_ms: float | None = None
         self._step_fast_said: bool = False
@@ -755,6 +757,7 @@ class SkydiveAppSession:
             fresh_frame_provider=self._capture_fresh_frame,
             pull_after_wait=self._should_pull_after_wait,
         )
+        self._live_vision = LiveVision(self.runtime, self._capture_fresh_frame)
         self.runtime.on_event(self._on_runtime_event)
 
     def _now(self) -> float:
@@ -1831,6 +1834,17 @@ class SkydiveAppSession:
                     await self._change_drive_mode(True)
             return
 
+        if etype == "quick.speech":
+            if (self.runtime.duplex_control and "quick_live_v1" in self.client_capabilities
+                    and self._resolved_target() == "windows" and not self.live_on
+                    and type(d.get("active")) is bool and type(d.get("connected")) is bool):
+                speaking = d["connected"] and d["active"]
+                if speaking != self._quick_speaking:
+                    self.runtime.set_soft_pause(speaking)
+                    self._quick_speaking = speaking
+                self._live_vision.update(d["connected"], speaking, d.get("observe") is True)
+            return
+
         if etype == "quick.pause" and self.runtime.duplex_control and self.runtime.quick_flow:
             if self._active_task_id and d.get("task_id") == self._active_task_id and type(d.get("active")) is bool:
                 await self._pause_quick(d["active"])
@@ -2228,6 +2242,7 @@ class SkydiveAppSession:
                 await asyncio.gather(self._tts_synth_task, return_exceptions=True)
             self._tts_synth_task = None
             self._discard_pending_speech()
+            await self._live_vision.close()
             aside = self._aside.cancel()
             if aside:
                 await asyncio.gather(aside, return_exceptions=True)

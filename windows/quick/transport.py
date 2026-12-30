@@ -42,6 +42,7 @@ def preferences():
         llada_enabled=False,
         llada_url=llada_live.WEB_URL,
         llada_playback=True,
+        llada_vision=False,
         tts_enabled=cfg.tts.enabled,
         tts_mode=cfg.tts.mode,
         tts_voice=cfg.tts.voice,
@@ -66,6 +67,7 @@ def preferences():
     c["stop_on_takeover"] = c["stop_on_takeover"] is not False
     c["llada_enabled"] = c["llada_enabled"] is True
     c["llada_playback"] = c["llada_playback"] is True
+    c["llada_vision"] = c["llada_vision"] is True
     c["modelProfiles"] = model_profiles.options(s, cfg.llm)
     c["reasoning_effort"] = c["modelProfiles"][0]["reasoning_effort"]
     c["hasKey"] = c["modelProfiles"][0]["hasKey"]
@@ -112,7 +114,7 @@ def save_options(fields):
     p = preferences()
     allowed = (set(p) - {"zh", "displays", "hasKey", "hasAsrKey", "modelProfiles"}) | {"token", "asr_api_key"}
     record = {k: v.strip() if isinstance(v, str) else v for k, v in fields.items() if k in allowed}
-    for flag in ("stop_on_takeover", "llada_enabled", "llada_playback"):
+    for flag in ("stop_on_takeover", "llada_enabled", "llada_playback", "llada_vision"):
         if flag in record and type(record[flag]) is not bool:
             raise ValueError(flag)
     if record.get("llada_enabled", p.get("llada_enabled")) or record.get("llada_url"):
@@ -193,10 +195,12 @@ class Client(ms.MiniSkydiveWindowsClient):
     @property
     def extra_capabilities(self):
         caps = ("action_wait", "guarded_navigation", "duplex_control", "quick_flow_v1")
-        return (*caps, "quick_launch_ack_v1", "quick_caption_v1") if getattr(self, "owns_backend", False) else caps
+        return (*caps, "quick_launch_ack_v1", "quick_caption_v1", "quick_live_v1") if getattr(self, "owns_backend", False) else caps
 
     flow = None
     llada_active = False
+    llada_vision = False
+    speech_gate = None
     stop_on_takeover = True
     allow_flow = False
     allow_direct = False
@@ -239,6 +243,7 @@ class Client(ms.MiniSkydiveWindowsClient):
         self.ui_language_pref = p["ui_language"]
         self.display_target = self.executor.display_target = p["display_target"]
         self.tts_enabled = p["tts_enabled"]
+        self.llada_vision = p.get("llada_vision") is True
         self.virtual_cursor_enabled = p["virtual_cursor"]
         self.stop_on_takeover = p.get("stop_on_takeover") is not False
         self.allow_navigation = p.get("guarded_navigation", True) is True and p["device_target"] == "windows"
@@ -331,7 +336,19 @@ class Client(ms.MiniSkydiveWindowsClient):
         return False
 
     def input_blocked(self):
-        return self.control_hold or self.voice_hold or self.manual_hold or bool(self.typing_task) or self.stop_flag.is_set()
+        return (self.control_hold or self.voice_hold or self.manual_hold or bool(self.typing_task)
+                or self.stop_flag.is_set() or self.speech_blocked())
+
+    def speech_blocked(self):
+        return self.speech_gate is not None and self.speech_gate.blocked
+
+    def live_control(self, active):
+        run = self.flow
+        if run:
+            run.vision.invalidate()
+        return self._post_net("json", {"type": "quick.speech", "data": {
+            "active": active, "connected": self.llada_active, "observe": self.llada_vision,
+        }})
 
     def _input_cancelled(self):
         return self.input_blocked() or flow_desktop.dispatch_cancelled()
@@ -341,7 +358,7 @@ class Client(ms.MiniSkydiveWindowsClient):
         # invalidates just that observation, not the user's desktop ownership.
         if run is not self.flow or run.stop.is_set() or self.control_hold or self.stop_flag.is_set():
             return False, "superseded"
-        if self.voice_hold or self.manual_hold or self.typing_task:
+        if self.voice_hold or self.manual_hold or self.typing_task or self.speech_blocked():
             return False, "visual_target_changed"
         if not run.stop_on_takeover and not run.revoked:
             return False, "foreground_changed"
@@ -372,6 +389,8 @@ class Client(ms.MiniSkydiveWindowsClient):
                 "duplex_fast": self.allow_navigation, "quick_flow": self.allow_flow and self.owns_backend,
                 "quick_direct": self.allow_direct and self.owns_backend,
             }})
+            if self.llada_active:
+                self.live_control(self.speech_blocked())
         if kind == "input.interrupted":
             if data.get("control_revision") == self.control_revision and self.control_hold:
                 self.voice_hold = self.control_hold = False

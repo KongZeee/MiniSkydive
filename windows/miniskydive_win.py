@@ -2213,13 +2213,13 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                             elif kind == "bytes":
                                 await ws.send(payload)
 
-                    async def screen_loop() -> None:
+                    async def screen_loop(frames=frames) -> None:
                         stream = None
                         while not self.stop_flag.is_set():
                             # When Live is paused, upload at most one silent baseline frame (`change_ratio=0.0`)
                             # so manual text tasks have an initial screen reference, then suspend passive capture
                             # until Live is resumed (on-demand `media.frame.request` remains active!).
-                            if not self.live_on and frames.latest is not None:
+                            if not self.live_on and (frames.latest is not None or getattr(self, "llada_active", False)):
                                 stream = None
                                 assert self._live_state_event is not None
                                 self._live_state_event.clear()
