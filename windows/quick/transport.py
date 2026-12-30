@@ -455,6 +455,13 @@ class Client(ms.MiniSkydiveWindowsClient):
         run = self.flow
         if self.input_blocked():
             return self._veto(run) if run else (False, "superseded")
+        if run and run.before_launch_frame(frame_seq) and parsed.verb in (
+            "click", "double_click", "right_click", "move", "drag", "mouse_down", "scroll",
+            "type", "hotkey", "press", "nav",
+        ):
+            # Never carry a buffered command from the launcher's image into
+            # the app. Ask the backend to re-evaluate a fresh observation.
+            return False, "visual_target_changed"
         if run and run.refresh_required and parsed.verb in ("click", "double_click", "right_click", "drag",
                                                            "hotkey", "type", "press", "scroll", "nav"):
             run.refresh_required = False
@@ -488,7 +495,7 @@ class Client(ms.MiniSkydiveWindowsClient):
             if not chain or self.live_on or self.stop_flag.is_set() or not self.allow_navigation:
                 return False, "nav_interrupted"
             return await asyncio.to_thread(chain.select, parsed.args["text"])
-        destination = hwnd = None
+        destination = hwnd = expected = point = None
         if chain:
             chain.anchor = None
         if (run or chain) and parsed.verb in ("click", "double_click", "right_click", "mouse_down", "drag"):
@@ -505,6 +512,8 @@ class Client(ms.MiniSkydiveWindowsClient):
                         destination = desktop.identity(clicked)
                         if not destination or destination[1] == os.getpid():
                             return False, "visual_target_changed"
+                        if parsed.verb in ("click", "double_click") and parsed.args.get("button", "left") == "left":
+                            expected = run.launcher_target(destination)
                     if chain and parsed.verb == "click" and parsed.args.get("button", "left") == "left":
                         hwnd = clicked
                 except (ValueError, OSError, TypeError):
@@ -517,14 +526,37 @@ class Client(ms.MiniSkydiveWindowsClient):
         ):
             if run.lost():
                 return self._veto(run)
-            with run.injecting(destination):
+            with run.injecting(destination, launcher_point=point if expected else None):
                 result = await super()._execute_frame_action(parsed, target, frames, frame_seq)
                 if run.revoked:
                     return False, "desktop_taken_over"
-                if result[0] and not run.after_external_input(destination):
+                if not result[0]:
+                    return result
+                accepted = (
+                    run.after_launcher_click(destination, expected) if expected else run.after_external_input(destination)
+                )
+                if not accepted:
                     # The OS may already have received the action. Never let
                     # a pause be mistaken for a retryable stale observation.
                     return False, "superseded" if run.is_set() else "desktop_taken_over"
+            if expected:
+                # Watch input again while the shell activates the application.
+                # Do not ACK the click early or start a nav chain on Explorer.
+                if not await run.confirm_launch():
+                    run.revoked = True
+                    if run.is_set():
+                        return False, "superseded"
+                    if run.stop_reason not in ("input", "window"):
+                        run.stop_reason = "launch"
+                    return False, "desktop_taken_over"
+                latest = frames.latest
+                if latest is None:
+                    run.revoked = True
+                    run.stop_reason = "focus"
+                    return False, "desktop_taken_over"
+                run.launch_frame = latest.seq
+                frames.clear_visual()
+                return result
         else:
             result = await super()._execute_frame_action(parsed, target, frames, frame_seq)
         if result[0] and hwnd and chain and chain is self.navigation:

@@ -236,6 +236,8 @@ class Run:
         self.stop_reason = ""
         self.launch = None
         self.launch_window = None
+        self.launch_source = None
+        self.launch_frame = None
         self.launch_ids = set()
         self.revoked = False
         self.vision = Observer(capture, self.stop, enabled=lambda: not self.is_set())
@@ -283,11 +285,21 @@ class Run:
         return self.stop.wait(seconds) or self.is_set()
 
     @contextmanager
-    def injecting(self, destination=None):
+    def injecting(self, destination=None, *, launcher_point=None):
         with self.activity.lock:
             self.activity.sending = True
+
+        def invalid():
+            if self._input_invalid(destination):
+                return True
+            if launcher_point and self.desktop.identity(self.desktop.point(*launcher_point)) != destination:
+                self.revoked = True
+                self._reject("window")
+                return True
+            return False
+
         try:
-            with checked_dispatch(lambda: self._input_invalid(destination)):
+            with checked_dispatch(invalid):
                 yield
         finally:
             with self.activity.lock:
@@ -328,22 +340,56 @@ class Run:
             self.prior = None
         return True
 
+    def launcher_target(self, destination):
+        if not destination or self.launch_frame is not None or self.launch or self.launch_ids:
+            return None
+        app = local_apps.mouse_open_target(self.goal)
+        if app and local_apps.Windows().is_launcher(destination):
+            return app
+        return None
+
+    def before_launch_frame(self, seq):
+        return self.launch_frame is not None and (type(seq) is not int or seq <= self.launch_frame)
+
+    def after_launcher_click(self, destination, expected):
+        # A taskbar/desktop icon belongs to Explorer. The actual application
+        # can appear before SendInput returns, or asynchronously afterwards.
+        # Record our click stamp exactly once, then observe (never inject)
+        # until the requested app owns the foreground.
+        if self.is_set() or self.revoked or self.activity.intervened or not self.anchor:
+            return False
+        state = self.desktop.state()
+        if not state:
+            # There can briefly be no foreground HWND. Keep the mouse-up
+            # timestamp so a subsequent human keystroke still cancels the wait.
+            stamp = self.desktop.input_stamp()
+            if stamp is None:
+                return self._reject("focus")
+            self.activity.reset((*self.anchor[:2], stamp), preserve_release=True)
+        else:
+            self.activity.reset(state, preserve_release=True)
+        self._watch_launch(expected, destination, state)
+        return True
+
     def after_launch(self, action):
         # Starting an app does not inject keys. Keep observing user input even
         # while waiting for its window, which may arrive after the executor ACK.
+        self._watch_launch(_expected_app(action), None, self.desktop.state())
+
+    def _watch_launch(self, expected, source, state):
         self.vision.invalidate()
-        expected = _expected_app(action)
         with self.activity.lock:
             self.launch_window = None
+            self.launch_source = source
             self.launch = (expected, time.monotonic() + 3.0)
-            self._note_launch_window(self.desktop.state())
+            self._note_launch_window(state)
 
     async def confirm_launch(self):
         # Process startup may take longer than the executor's launch delay.
         # Poll for readiness without delaying cancellation or repeating launch.
         while not self.is_set() and self.launch and time.monotonic() <= self.launch[1]:
             current = self._current()
-            if self.activity.intervened:
+            if self.activity.intervened or self.revoked or (self.launch_source and self.refresh_required):
                 return False
             if current and self._accept_launch(current):
                 return True
@@ -354,19 +400,33 @@ class Run:
 
     def _note_launch_window(self, state):
         # Limit the foreground transition itself, not the next model's latency.
+        if state and self.launch_source and self.launch_window and state[:2] != self.launch_window:
+            # Never follow a second, unrelated switch, even if the app regains focus.
+            self.revoked = True
+            self._reject("window")
         if (
             state and self.anchor and self.launch_window is None
-            and state[:2] != self.anchor[:2] and time.monotonic() <= self.launch[1]
+            and state[:2] not in (self.anchor[:2], self.launch_source) and time.monotonic() <= self.launch[1]
         ):
             self.launch_window = state[:2]
 
     def _accept_launch(self, state):
         with self.activity.lock:
             self._note_launch_window(state)
+        if self.revoked or (self.launch_source and self.launch_window is None):
+            return False
         if state[:2] != (self.launch_window or self.anchor[:2]):
             return self._reject("window")
         try:
-            if not local_apps.Windows().matches(state[0], self.launch[0]):
+            windows = local_apps.Windows()
+            if self.launch_source:
+                exe = windows.executable(state[0])
+                if exe and exe != "applicationframehost.exe" and exe not in self.launch[0].processes:
+                    self.revoked = True
+                    return self._reject("window")
+                if not windows.opened_main(state[:2], self.launch[0]):
+                    return self._reject("launch")
+            elif not windows.matches(state[0], self.launch[0]):
                 return self._reject("focus" if state[:2] == self.anchor[:2] else "window")
         except OSError:
             return self._reject("focus")
@@ -376,7 +436,10 @@ class Run:
         if current[:2] != state[:2]:
             return self._reject("window")
         with self.activity.lock:
+            if self.revoked or self.activity.intervened or self.is_set():
+                return False
             self.anchor, self.prior, self.launch = current, None, None
+            self.launch_source = None
         self.stop_reason = ""
         self.vision.invalidate()
         return True
@@ -749,6 +812,8 @@ class Run:
         if (
             self.closed
             or self.is_set()
+            or self.revoked
+            or self.before_launch_frame(item.get("frame_seq"))
             or item.get("flow_task") != self.task_id
             or item.get("mode") != "drive"
             or not isinstance(size, list)

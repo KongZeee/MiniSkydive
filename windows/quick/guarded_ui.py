@@ -196,16 +196,14 @@ class Desktop:
             return []
         return result
 
+    def input_stamp(self):
+        stamp = (wt.DWORD * 2)(8, 0)
+        return stamp[1] if self.user.GetLastInputInfo(ct.byref(stamp)) else None
+
     def state(self):
         hwnd = self.user.GetForegroundWindow()
-        pid = wt.DWORD()
-        stamp = (wt.DWORD * 2)(8, 0)
-        if (
-            hwnd
-            and self.user.GetWindowThreadProcessId(wt.HWND(hwnd), ct.byref(pid))
-            and self.user.GetLastInputInfo(ct.byref(stamp))
-        ):
-            return hwnd, pid.value, stamp[1]
+        if hwnd and (pair := self.identity(hwnd)) and (stamp := self.input_stamp()) is not None:
+            return (*pair, stamp)
         return None
 
 

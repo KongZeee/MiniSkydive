@@ -23,7 +23,8 @@ _ERRORS = {
 def stopped(reason, zh):
     messages = {
         "input": ("检测到新的鼠标或键盘操作，已停止。", "Mouse or keyboard input detected. Stopped."),
-        "window": ("前台窗口已切换，已停止。", "Another window is active. Stopped."),
+        "window": ("当前窗口与预期不符，为避免误操作已停止。", "Unexpected foreground window. Stopped to avoid acting in the wrong app."),
+        "launch": ("已点击图标，但未能确认目标应用的主窗口，已停止后续操作。", "Clicked the icon but could not verify the app's main window. Stopped."),
         "focus": ("无法确认原窗口，请切回目标窗口再试。", "Could not restore focus. Return to the target window."),
         "target": ("无法确认操作目标，已停止。", "Could not verify the target. Stopped."),
     }

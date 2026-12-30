@@ -55,6 +55,33 @@ APPS = (
 )
 _BY_NAME = {name.casefold(): app for app in APPS for name in app.names}
 
+# Only the user's explicit opening clause can identify a destination after
+# clicking a launcher. Text on screen, message bodies and model hints cannot.
+_CLICK_OPEN = re.compile(
+    r"^(?:(?:请|麻烦)(?:你)?)?(?:帮我|给我)?(?:先)?\s*(?:使?用鼠标(?:左键)?\s*)?"
+    r"(?:打开|启动|切换到|切到|切回|点击|单击|双击|点开)(?:一下)?\s*"
+    r"(?:(?:任务栏|桌面|托盘)(?:上|里|中)?的?)?\s*"
+    r"|^(?:please\s+)?(?:use (?:the )?mouse to )?(?:open|launch|switch to|click|double[- ]click)\s+(?:the\s+)?",
+    re.IGNORECASE,
+)
+_CLICK_NAME = re.compile(
+    r"(?P<app>" + "|".join(re.escape(n) for n in sorted(_BY_NAME, key=len, reverse=True)) + r")"
+    r"(?:的?(?:图标|主窗口|窗口)|\s+icon)?"
+    r"(?=$|[，,。!！、；;]|\.(?:\s|$)|然后|并且|接着|再|并|给|向|搜索|查找|发给|\s+(?:and|then)\b)",
+    re.IGNORECASE,
+)
+
+
+def mouse_open_target(goal):
+    """Name a destination for verification only. This never starts an application."""
+    if not goal or len(goal) > 1024 or not goal.isprintable():
+        return None
+    text = goal.strip()
+    prefix = _CLICK_OPEN.match(text)
+    if prefix and (matched := _CLICK_NAME.match(text, prefix.end())):
+        return _BY_NAME.get(matched["app"].casefold())
+    return None
+
 
 @lru_cache(maxsize=1)
 def app_spellings():
@@ -286,6 +313,28 @@ class Windows:
         buf = ct.create_unicode_buffer(128)
         self.user.GetClassNameW(hwnd, buf, len(buf))
         return buf.value
+
+    def is_launcher(self, identity):
+        """Windows shell surfaces, excluding ordinary Explorer folder windows."""
+        hwnd, pid = identity
+        return (
+            self.class_name(hwnd) in (
+                "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "NotifyIconOverflowWindow",
+                "TopLevelWindowForOverflowXamlIsland", "Progman", "WorkerW",
+            )
+            and self.pid(hwnd) == pid and self.executable(hwnd) == "explorer.exe"
+        )
+
+    def opened_main(self, identity, app):
+        """A shell click may activate the main app, never an arbitrary dialog or chat."""
+        hwnd, pid = identity
+        if not self.matches(hwnd, app) or not self.standalone(hwnd) or self.user.IsIconic(hwnd):
+            return False
+        if app == WECHAT:
+            main = self.wechat_main()
+            if not main or (main.hwnd, main.pid) != identity:
+                return False
+        return self.pid(hwnd) == pid
 
     def wechat_main(self):
         candidates, tray_pids = [], set()

@@ -432,6 +432,169 @@ def test_pointer_actions_do_not_forget_dock_return_target(quick_client, verb):
     assert client.flow._bind() and desk.restores == 1 and client.flow.anchor[:2] == desk.origin
 
 
+@pytest.mark.parametrize(
+    "goal, expected",
+    [
+        ("用鼠标打开微信，给测试联系人发一句话", "微信"),
+        ("请帮我用鼠标打开微信给测试联系人发一句话", "微信"),
+        ("请用鼠标点击任务栏上的微信图标，然后看一下界面", "微信"),
+        ("用鼠标双击桌面上的画图图标", "画图"),
+        ("切换到记事本，再输入测试", "记事本"),
+        ("Open Microsoft Edge and show the page", "Edge"),
+        ("use the mouse to open WeChat, then look at the screen", "微信"),
+        ("给某人输入“打开微信”", None),
+        ("不要打开微信", None),
+        ("打开微信支付", None),
+        ("打开微信或者QQ", None),
+        ("如果找不到就打开微信", None),
+        ("请点击图标", None),
+        ("open wechat.exe --settings", None),
+        ("打开微信.com", None),
+        ("打开自定义聊天工具", None),
+    ],
+)
+def test_mouse_launch_requires_an_explicit_app_in_the_opening_clause(goal, expected):
+    apps = flow_desktop.local_apps
+    assert apps.mouse_open_target(goal) == (apps.by_name(expected) if expected else None)
+
+
+def test_shell_and_wechat_main_require_os_identity_and_unique_main():
+    apps = flow_desktop.local_apps
+    win = apps.Windows.__new__(apps.Windows)
+    win.class_name = lambda hwnd: "Shell_TrayWnd"
+    win.executable = lambda hwnd: "explorer.exe"
+    win.pid = lambda hwnd: 351
+    assert win.is_launcher((9, 351))
+    assert not win.is_launcher((9, 352))
+    win.executable = lambda hwnd: "other.exe"
+    assert not win.is_launcher((9, 351))
+    win.executable = lambda hwnd: "explorer.exe"
+    win.class_name = lambda hwnd: "CabinetWClass"
+    assert not win.is_launcher((9, 351))
+    win.matches = lambda *args: True
+    win.standalone = lambda hwnd: True
+    win.user = SimpleNamespace(IsIconic=lambda hwnd: False)
+    win.wechat_main = lambda: None
+    assert not win.opened_main((9, 351), apps.WECHAT)
+    win.wechat_main = lambda: SimpleNamespace(hwnd=9, pid=351)
+    assert win.opened_main((9, 351), apps.WECHAT)
+    assert not win.opened_main((12, 351), apps.WECHAT)
+    assert not win.opened_main((9, 352), apps.WECHAT)
+    win.standalone = lambda hwnd: False
+    assert not win.opened_main((9, 351), apps.WECHAT)
+
+
+@pytest.fixture
+def shell_click(quick_client, monkeypatch):
+    client, desk, frames, transport = quick_client
+    run = client.flow
+    run.goal = "用鼠标打开微信，查看窗口"
+    desk.app = (823, 555)
+    desk.other = (912, 777)
+    desk.input_stamp = lambda: desk.stamp
+    desk.launcher = True
+    apps = transport.flow_desktop.local_apps
+    win = SimpleNamespace(
+        is_launcher=lambda pair: desk.launcher and pair == desk.origin,
+        executable=lambda hwnd: "weixin.exe" if hwnd == desk.app[0] else "other.exe",
+        opened_main=lambda pair, app: pair == desk.app and app == apps.WECHAT,
+    )
+    monkeypatch.setattr(apps, "Windows", lambda: win)
+    frames.latest = replace(frames.latest, seq=7)
+    frames.clear_visual = Mock()
+    click = SimpleNamespace(verb="click", args={"x": 55, "y": 52})
+    return client, desk, frames, click
+
+
+@pytest.mark.parametrize("start", ["immediate", "taskbar", "previous", "no_foreground"])
+def test_taskbar_click_only_resumes_on_new_app_observation(shell_click, start):
+    client, desk, frames, click = shell_click
+    run = client.flow
+
+    async def dispatch(*_):
+        desk.stamp += 1
+        desk.front = {
+            "immediate": desk.app, "taskbar": desk.origin, "previous": desk.dock, "no_foreground": None,
+        }[start]
+        asyncio.get_running_loop().call_later(0.04, setattr, desk, "front", desk.app)
+        return SimpleNamespace(ok=True, error=None)
+
+    client.executor.execute.side_effect = dispatch
+    assert asyncio.run(client._execute_frame_action(click, None, frames, 7)) == (True, None)
+    assert run.anchor[:2] == desk.app and not run.lost() and run.prior is None
+    frames.clear_visual.assert_called_once()
+    assert not run.launcher_target(desk.origin)
+    key = SimpleNamespace(verb="press", args={"keys": ["tab"]})
+    for seq in (None, 6, 7):
+        assert asyncio.run(client._execute_frame_action(key, None, frames, seq)) == (False, "visual_target_changed")
+    client.executor.execute.assert_awaited_once()
+    client.executor.execute.side_effect = None
+    frames.latest = replace(frames.latest, seq=8)
+    assert asyncio.run(client._execute_frame_action(key, None, frames, 8)) == (True, None)
+    desk.front = desk.other
+    assert asyncio.run(client._execute_frame_action(key, None, frames, 9)) == (False, "desktop_taken_over")
+    assert client.executor.execute.await_count == 2
+
+
+@pytest.mark.parametrize(
+    "case", ["other_app", "real_input", "outside_shell", "no_request", "right_click", "swapped", "pause", "wrong_then_app"]
+)
+def test_taskbar_launch_never_grants_unrelated_input(shell_click, case):
+    client, desk, frames, click = shell_click
+    run = client.flow
+    if case == "outside_shell":
+        desk.launcher = False
+    if case == "no_request":
+        run.goal = "我想查查微信的使用说明"
+    if case == "right_click":
+        click.verb = "right_click"
+
+    async def dispatch(*_):
+        desk.stamp += 1
+        desk.front = desk.other if case == "other_app" else desk.app
+        if case in ("real_input", "swapped", "pause", "wrong_then_app"):
+            desk.front = desk.origin
+
+            def interfere():
+                if case == "real_input":
+                    desk.stamp += 1
+                elif case == "swapped":
+                    client.flow = None
+                elif case == "pause":
+                    client.manual_hold = True
+                else:
+                    run._note_launch_window((*desk.other, desk.stamp))
+                desk.front = desk.app
+
+            asyncio.get_running_loop().call_later(0.015, interfere)
+        return SimpleNamespace(ok=True, error=None)
+
+    client.executor.execute.side_effect = dispatch
+    expected = "superseded" if case in ("swapped", "pause") else "desktop_taken_over"
+    assert asyncio.run(client._execute_frame_action(click, None, frames, 7)) == (False, expected)
+    assert run.anchor[:2] == desk.dock and not run.activity.sending
+    if case == "real_input":
+        assert run.stop_reason == "input"
+    client.executor.execute.assert_awaited_once()
+    frames.clear_visual.assert_not_called()
+
+
+def test_launcher_without_verified_window_stops_once(shell_click, monkeypatch):
+    client, _, frames, click = shell_click
+    run = client.flow
+    original = run.confirm_launch
+
+    async def timeout():
+        run.launch = (run.launch[0], time.monotonic() - 0.1)
+        return await original()
+
+    monkeypatch.setattr(run, "confirm_launch", timeout)
+    assert asyncio.run(client._execute_frame_action(click, None, frames, 7)) == (False, "desktop_taken_over")
+    assert run.stop_reason == "launch" and run.lost()
+    assert "未能确认" in task_status.stopped(run.stop_reason, True)
+    client.executor.execute.assert_awaited_once()
+
+
 def test_early_input_preserves_only_the_original_enter_release():
     run, desk = dock_run(held=True)
     deadline = run.activity.release_by
