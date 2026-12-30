@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import threading
 import time
 from contextlib import contextmanager
+from contextvars import ContextVar
 from ctypes import wintypes
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -22,9 +24,73 @@ else:
     import office_tools
     import vision_uia
     from flow_vision import Observer, Template, wait_label
-from skydive_agent.actions.windows_executor import map_windows_coords
+from skydive_agent.actions.windows_executor import (
+    WINDOWS_APP_ALIASES,
+    map_windows_coords,
+)
 from skydive_agent.agent.quick_flow import allowed, repeat_count, safe_control
 from skydive_agent.types import ActionCommand
+
+# asyncio.to_thread copies the caller's context. A delayed input worker must
+# keep checking the original Run, even if the client has switched to a new one.
+_DISPATCH_CHECK = ContextVar("quick_dispatch_check", default=None)
+
+
+def dispatch_cancelled():
+    check = _DISPATCH_CHECK.get()
+    return check is not None and check()
+
+
+@contextmanager
+def checked_dispatch(check):
+    token = _DISPATCH_CHECK.set(check)
+    try:
+        yield
+    finally:
+        _DISPATCH_CHECK.reset(token)
+
+
+def launch_command(record):
+    if not isinstance(record, list) or len(record) != 2 or not all(isinstance(s, str) for s in record):
+        return None
+    verb, text = record
+    if not text or text != text.strip() or not text.isprintable():
+        return None
+    if verb == "open_url":
+        try:
+            url = urlsplit(text if "://" in text else "https://" + text)
+            if (
+                len(text) > 4096 or url.scheme not in ("http", "https") or not url.hostname
+                or url.username is not None or url.password is not None or "\\" in text
+                or any(c.isspace() for c in url.netloc) or url.port == 0
+            ):
+                return None
+        except ValueError:
+            return None
+    elif verb == "open_app":
+        # The launch channel takes an application name, never a shell line,
+        # filesystem path, custom URL handler or arguments for another command.
+        if not re.fullmatch(r"[\w][\w ().+\-]{0,95}", text) or text.lower().endswith(
+            (".bat", ".cmd", ".ps1", ".vbs", ".js", ".lnk", ".url", ".msi")
+        ):
+            return None
+    else:
+        return None
+    return ActionCommand(verb, {"text": text}, verb)
+
+
+def _expected_app(action):
+    if action.verb == "open_url":
+        return local_apps.BROWSER
+    name = action.args["text"].strip().casefold()
+    mapped = WINDOWS_APP_ALIASES.get(name, name).casefold()
+    if mapped == "ms-settings:":
+        return local_apps.by_name("settings")
+    executable = mapped.removesuffix(".exe") + ".exe"
+    for app in local_apps.APPS:
+        if executable in app.processes:
+            return app
+    return local_apps.by_name(name.removesuffix(".exe")) or local_apps.App((name,), (executable,))
 
 
 class _WebWindow(vision_uia.Window):
@@ -82,13 +148,16 @@ class _Activity:
         self.sending = False
         self.intervened = False
 
-    def reset(self, state, *, submitting=False):
+    def reset(self, state, *, submitting=False, preserve_release=False):
         with self.lock:
             self.stamp = state[2] if state else None
             self.position = self.desktop.pointer() if self.available else None
             self.intervened = False
-            self.return_held = self.available and submitting and self.desktop.key_down(0x0D)
-            self.release_by = time.monotonic() + 1.0
+            if preserve_release:
+                self.return_held = self.return_held and self.desktop.key_down(0x0D)
+            else:
+                self.return_held = self.available and submitting and self.desktop.key_down(0x0D)
+                self.release_by = time.monotonic() + 1.0
 
     def check(self, state):
         if self.intervened or not state:
@@ -114,6 +183,44 @@ class _Activity:
         return False
 
 
+class _Readback:
+    """Read the result of one dispatched UIA action, even during a soft pause.
+
+    Never use this guard for input or activation. It can only observe the exact
+    window we already wrote to, without rebinding or authorizing a second write.
+    """
+
+    def __init__(self, run):
+        self.run = run
+        self.window = run.anchor[:2]
+
+    def is_set(self):
+        run = self.run
+        owner = run.owner
+        if (
+            not run.sent or run.revoked or run.stop.is_set() or owner.flow is not run
+            or run.target != owner.display_target or not owner.allow_navigation
+            or getattr(owner, "control_hold", False) or getattr(owner, "stop_flag", run.stop).is_set()
+            or not run.anchor or run.anchor[:2] != self.window
+        ):
+            return True
+        current = run._current()
+        return not current or current[:2] != self.window
+
+    def _inside(self, rect):
+        return self.run._inside(rect)
+
+    def confirm(self, win, predicate):
+        deadline = time.monotonic() + 0.60
+        while True:
+            win._guard(self)
+            if predicate():
+                win._guard(self)
+                return True
+            if time.monotonic() >= deadline or self.run.stop.wait(0.026):
+                return False
+
+
 class Run:
     """A task-scoped capability. Old workers keep their own permanently revoked event."""
 
@@ -129,6 +236,8 @@ class Run:
         self.stop_reason = ""
         self.launch = None
         self.launch_window = None
+        self.launch_ids = set()
+        self.revoked = False
         self.vision = Observer(capture, self.stop, enabled=lambda: not self.is_set())
         self.writes = set()
         self.sent = False
@@ -174,39 +283,74 @@ class Run:
         return self.stop.wait(seconds) or self.is_set()
 
     @contextmanager
-    def injecting(self):
+    def injecting(self, destination=None):
         with self.activity.lock:
             self.activity.sending = True
         try:
-            yield
+            with checked_dispatch(lambda: self._input_invalid(destination)):
+                yield
         finally:
             with self.activity.lock:
                 self.activity.sending = False
 
-    def after_external_input(self):
+    def _input_invalid(self, destination, state=None):
+        if self.is_set() or self.revoked or not self.anchor or self.activity.intervened:
+            return True
+        finished = state is not None
+        state = state or self.desktop.state()
+        allowed = (self.anchor[:2], destination)
+        if state and state[:2] in allowed:
+            return False
+        # A click can open an owned dialog. It cannot grant input to an
+        # unrelated window, even one hosted by the same process.
+        if (
+            finished and destination and hasattr(self.desktop, "owned_by")
+            and self.desktop.owned_by(state[:2], destination) is True
+        ):
+            return False
+        self.revoked = True
+        self._reject("window" if state else "focus")
+        return True
+
+    def after_external_input(self, destination=None):
         self.vision.invalidate()
-        self.anchor = self.desktop.state()
-        self.activity.reset(self.anchor)
-        self.prior = None
+        state = self.desktop.state()
+        if not state:
+            self.revoked = True
+            return self._reject("focus")
+        if self._input_invalid(destination, state):
+            return False
+        self.anchor = state
+        self.activity.reset(self.anchor, preserve_release=True)
+        # Moving the cursor or scrolling can leave the dock in front. Retain
+        # only its original return target for the next keyboard / named action.
+        if not self._on_dock(state):
+            self.prior = None
+        return True
 
     def after_launch(self, action):
         # Starting an app does not inject keys. Keep observing user input even
         # while waiting for its window, which may arrive after the executor ACK.
         self.vision.invalidate()
-        expected = (
-            local_apps.BROWSER
-            if action.verb == "open_url"
-            else local_apps.by_name(str(action.args.get("text", "")).strip().removesuffix(".exe"))
-        )
-        if expected:
-            with self.activity.lock:
-                self.launch_window = None
-                self.launch = (expected, time.monotonic() + 3.0)
-                self._note_launch_window(self.desktop.state())
-        else:
-            # No reliable way to identify a later handoff for an unknown app.
-            self.anchor = self._current()
-            self.prior = None
+        expected = _expected_app(action)
+        with self.activity.lock:
+            self.launch_window = None
+            self.launch = (expected, time.monotonic() + 3.0)
+            self._note_launch_window(self.desktop.state())
+
+    async def confirm_launch(self):
+        # Process startup may take longer than the executor's launch delay.
+        # Poll for readiness without delaying cancellation or repeating launch.
+        while not self.is_set() and self.launch and time.monotonic() <= self.launch[1]:
+            current = self._current()
+            if self.activity.intervened:
+                return False
+            if current and self._accept_launch(current):
+                return True
+            if current and self.launch_window and current[:2] != self.launch_window:
+                return False
+            await asyncio.sleep(0.03)
+        return False
 
     def _note_launch_window(self, state):
         # Limit the foreground transition itself, not the next model's latency.
@@ -233,6 +377,7 @@ class Run:
             return self._reject("window")
         with self.activity.lock:
             self.anchor, self.prior, self.launch = current, None, None
+        self.stop_reason = ""
         self.vision.invalidate()
         return True
 
@@ -315,7 +460,7 @@ class Run:
         return True
 
     def lost(self):
-        if self.is_set() or not self.anchor:
+        if self.is_set() or self.revoked or not self.anchor:
             return True
         current = self._current()
         if not current:
@@ -357,7 +502,8 @@ class Run:
         self.sent = True
         operation()
         self.vision.invalidate()
-        self._check(win)
+        # The caller must verify the operation. A pause racing with an
+        # already committed write must not turn it into a retry.
         return True
 
     def _web(self, win, parts):
@@ -503,20 +649,28 @@ class Run:
                     return _count_visible(win, parts[2], self) == 1
 
                 dispatch = invoke.Invoke
-            if not verified() and not self._commit(win, item, dispatch):
+            # Unlike a stateful checkbox or field, a button must actually be
+            # invoked before a newly visible result can attest to the press.
+            if verified():
+                if op == "press":
+                    return self._result("waiting")
+            elif not self._commit(win, item, dispatch):
                 return self._result("waiting")
 
+            evidence = _Readback(self) if self.sent else None
+
             def readback():
-                return verified() and (
-                    op == "press"
-                    or (
-                        not item.CurrentIsPassword
-                        and not item.CurrentIsOffscreen
-                        and (item.CurrentName or "").strip() == label
-                    )
+                if op == "press":
+                    return _count_visible(win, parts[2], evidence) == 1
+                return (
+                    not item.CurrentIsPassword
+                    and not item.CurrentIsOffscreen
+                    and (item.CurrentName or "").strip() == label
+                    and verified()
                 )
 
-            return self._result("verified" if self._wait_for(win, readback) else "unknown")
+            ok = evidence.confirm(win, readback) if evidence else self._wait_for(win, readback)
+            return self._result("verified" if ok else "unknown")
 
     def _result(self, status, **details):
         return {"status": status, "sent": self.sent, **details}

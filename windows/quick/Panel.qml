@@ -662,7 +662,7 @@ Window {
                     Head{text:panel.t("JPEG 质量","JPEG quality")+"     "+Math.round(quality.value)}
                     ScaleBar {id:quality;from:30;to:95;stepSize:1}
                     Toggle{id:cursorSwitch;text:panel.t("显示 AI 光标与点击波纹","AI pointer and click ripple")}
-                    Toggle{id:captions;text:panel.t("以宽幅字幕显示回复","Wide reply captions")}
+                    Toggle{id:captions;text:panel.t("在桌面动态显示回复","Show live replies on the desktop")}
                     Foot{text:panel.t("Esc 停止当前任务，连续按两次暂停监听。","Esc stops a task. Press twice to pause voice input.")}
                 }
                 Page {

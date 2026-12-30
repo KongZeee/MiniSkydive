@@ -2,19 +2,30 @@
 
 import asyncio
 import io
+import json
 import os
+import queue
+import sys
 import threading
 import time
 import zipfile
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from PIL import Image, ImageDraw
 
 from skydive_agent.agent.quick_flow import valid_export
 from skydive_agent.types import ScreenFrame
-from windows.quick import flow_desktop, flow_vision, office_tools, task_status
+from windows.quick import (
+    flow_desktop,
+    flow_vision,
+    guarded_ui,
+    office_tools,
+    task_status,
+)
 
 
 def test_frame_cache_is_optional_bounded_and_never_defaults_to_the_latest():
@@ -161,6 +172,49 @@ def session():
     return owner, run
 
 
+@pytest.mark.parametrize("pause", ["manual_hold", "voice_hold", "typing_task"])
+def test_pause_during_uia_write_can_observe_but_never_authorize_more_input(pause):
+    client, run = session()
+    client.input_blocked = lambda: bool(getattr(client, pause, False))
+    item = SimpleNamespace(
+        CurrentName="状态", CachedName="状态", CurrentIsOffscreen=False,
+        CurrentIsPassword=False, CurrentIsEnabled=True, CurrentControlType=1, CachedControlType=1,
+    )
+
+    def guard(token):
+        if token.is_set():
+            raise RuntimeError("cancelled")
+
+    win = SimpleNamespace(_guard=guard)
+    change = Mock(side_effect=lambda: setattr(client, pause, True))
+    assert run._commit(win, item, change)
+    assert run.is_set() and run.lost()
+    assert flow_desktop._Readback(run).confirm(win, lambda: True)
+    with pytest.raises(RuntimeError, match="cancelled"):
+        run._commit(win, item, change)
+    change.assert_called_once()
+
+
+@pytest.mark.parametrize("reason", ["window", "keyboard", "replaced", "stop", "cancel", "display", "unsent"])
+def test_readback_never_crosses_an_ownership_boundary(reason):
+    client, run = session()
+    run.sent = reason != "unsent"
+    proof = flow_desktop._Readback(run)
+    if reason == "window":
+        run.desktop.state = lambda: (705, 9999999, 84)
+    elif reason == "keyboard":
+        run.desktop.state = lambda: (700, 9999999, 85)
+    elif reason == "replaced":
+        client.flow = None
+    elif reason == "stop":
+        run.close()
+    elif reason == "cancel":
+        client.control_hold = True
+    elif reason == "display":
+        client.display_target = "new"
+    assert proof.is_set()
+
+
 def test_pause_does_not_expire_and_stop_remains_final(monkeypatch):
     client, run = session()
     client.input_blocked = lambda: True
@@ -212,6 +266,12 @@ class InputDesktop:
     def describe(self, hwnd):
         assert hwnd == self.origin[0]
         return SimpleNamespace(value=self.origin)
+
+    def identity(self, hwnd):
+        return self.origin if hwnd == self.origin[0] else None
+
+    def point(self, x, y):
+        return self.origin[0]
 
     def restore(self, hwnd):
         assert hwnd.value == self.origin[0]
@@ -340,6 +400,259 @@ def test_only_own_successful_input_advances_the_input_stamp():
     assert "鼠标" in task_status.stopped(run.stop_reason, True)
     assert "window" in task_status.stopped("window", False)
     assert "原窗口" in task_status.stopped("focus", True)
+
+
+@pytest.fixture
+def quick_client(monkeypatch):
+    win = Path(__file__).resolve().parents[1] / "windows"
+    monkeypatch.syspath_prepend(str(win))
+    monkeypatch.syspath_prepend(str(win / "quick"))
+    import transport
+
+    client = transport.Client.__new__(transport.Client)
+    client.ui_queue, client.stop_flag = queue.Queue(), threading.Event()
+    client.control_hold = client.voice_hold = client.live_on = False
+    client.allow_flow = client.allow_navigation = client.owns_backend = True
+    client.dock_hwnd, client.prior_window = 11, (700, 9999999)
+    client.display_target, client.navigation = "auto", None
+    client.executor = SimpleNamespace(execute=AsyncMock(return_value=SimpleNamespace(ok=True, error=None)))
+    desk = InputDesktop(client)
+    client.flow = transport.flow_desktop.Run(client, "5", "勾选「状态」", lambda: None, desktop=desk)
+    client.flow.vision.target_current = lambda *_: True
+    frame = shot((55, 52))
+    frames = SimpleNamespace(lookup=lambda _: frame, observed=lambda _: frame, latest=frame)
+    return client, desk, frames, transport
+
+
+@pytest.mark.parametrize("verb", ["move", "scroll"])
+def test_pointer_actions_do_not_forget_dock_return_target(quick_client, verb):
+    client, desk, frames, _ = quick_client
+    command = SimpleNamespace(verb=verb, args={"x": 55, "y": 52, "dy": 30})
+    assert asyncio.run(client._execute_frame_action(command, None, frames, 1)) == (True, None)
+    assert client.flow._bind() and desk.restores == 1 and client.flow.anchor[:2] == desk.origin
+
+
+def test_early_input_preserves_only_the_original_enter_release():
+    run, desk = dock_run(held=True)
+    deadline = run.activity.release_by
+    with run.injecting():
+        desk.stamp += 1
+        assert run.after_external_input()
+    assert run.activity.release_by == deadline
+    desk.down.clear()
+    desk.stamp += 1
+    assert run._bind() and not run.activity.return_held
+    desk.stamp += 1
+    assert run.lost()
+
+
+def test_type_chunks_stop_when_focus_switches(quick_client, monkeypatch):
+    from skydive_agent.actions import windows_executor as executor
+
+    client, desk, frames, _ = quick_client
+    assert client.flow._bind()
+    command = SimpleNamespace(verb="type", args={"text": "A" * 95})
+    monkeypatch.setattr(executor, "enable_windows_dpi_awareness", lambda: None)
+    monkeypatch.setattr(executor, "get_windows_virtual_bounds", lambda: (0, 0, 380, 260))
+    monkeypatch.setattr(executor, "check_windows_uipi_target", lambda *_: (True, ""))
+    engine = executor.WindowsExecutor()
+    engine.input_cancelled = client._input_cancelled
+    batches = []
+
+    def simulated_send(events):
+        batches.append(len(events))
+        desk.front = (996, 780)
+
+    monkeypatch.setattr(engine, "_send_inputs", simulated_send)
+
+    async def run():
+        with client.flow.injecting(), pytest.raises(InterruptedError):
+            await asyncio.to_thread(engine._exec_win32_sync, command, frames.latest)
+
+    asyncio.run(run())
+    assert batches == [64] and client.flow.lost()
+
+
+@pytest.mark.parametrize("switch", ["click", "other", "reused", "drag", "replacement"])
+def test_input_worker_keeps_original_run_and_destination_across_threads(quick_client, switch):
+    client, desk, frames, _ = quick_client
+    run = client.flow
+    command = SimpleNamespace(verb="click", args={"x": 55, "y": 52})
+    if switch == "drag":
+        command = SimpleNamespace(verb="drag", args={"x1": 55, "y1": 52, "x2": 61, "y2": 70})
+    checks = []
+
+    async def execute(*_):
+        checks.append(await asyncio.to_thread(client._input_cancelled))
+        desk.stamp += 1
+        if switch == "replacement":
+            client.flow = None
+        else:
+            desk.front = {"click": desk.origin, "reused": (desk.origin[0], 667)}.get(switch, (800, 22))
+        checks.append(await asyncio.to_thread(client._input_cancelled))
+        return SimpleNamespace(ok=True, error=None)
+
+    client.executor.execute = execute
+    ok, error = asyncio.run(client._execute_frame_action(command, None, frames, 1))
+    assert checks == [False, switch != "click"]
+    assert not run.activity.sending and not client._input_cancelled()
+    if switch == "click":
+        assert ok and run.anchor[:2] == desk.origin and not run.lost()
+    else:
+        assert not ok and error == ("superseded" if switch == "replacement" else "desktop_taken_over")
+        assert run.anchor[:2] == desk.dock and run.lost()
+
+
+@pytest.mark.parametrize("reason", ["voice_hold", "manual_hold", "typing_task", "replacement"])
+def test_interruption_during_visual_recheck_does_not_report_takeover(quick_client, reason):
+    client, _, frames, _ = quick_client
+
+    def interrupt(*_):
+        if reason == "replacement":
+            client._end_flow()
+        else:
+            setattr(client, reason, "5" if reason == "typing_task" else True)
+        return True
+
+    client.flow.vision.target_current = interrupt
+    command = SimpleNamespace(verb="click", args={"x": 55, "y": 52})
+    expected = "superseded" if reason == "replacement" else "visual_target_changed"
+    assert asyncio.run(client._execute_frame_action(command, None, frames, 1)) == (False, expected)
+    client.executor.execute.assert_not_called()
+
+
+def test_navigation_accepts_motion_but_latches_a_manual_click():
+    run, desk = dock_run()
+    assert run._bind()
+    chain = guarded_ui.Navigation("选择「天气」")
+    chain.begin(desk, desk.origin[0])
+    desk.stamp = desk.moved = desk.stamp + 1
+    assert not chain.is_set()
+    desk.stamp += 1
+    assert chain.is_set()
+    desk.stamp = desk.moved = desk.stamp + 1
+    assert chain.is_set()
+
+
+@pytest.mark.parametrize("verb", ["type", "click"])
+def test_pause_resume_between_preflight_and_dispatch_drops_stale_action(quick_client, verb):
+    client, _, frames, _ = quick_client
+
+    def resumed(*args):
+        client.flow.refresh_required = True
+        return True
+
+    client.flow.vision.target_current = client.flow._bind = resumed
+    command = SimpleNamespace(verb=verb, args={"x": 55, "y": 52, "text": "stale"})
+    assert asyncio.run(client._execute_frame_action(command, None, frames, 1)) == (False, "visual_target_changed")
+    assert not client.flow.refresh_required
+    client.executor.execute.assert_not_called()
+
+
+@pytest.mark.parametrize("record", [
+    ["open_url", "file:///example"], ["open_url", "https://user:pass@example.org/"],
+    ["open_url", "javascript:alert(1)"], ["open_app", "example.exe && whoami"],
+    ["open_app", r"C:\test.cmd"], ["type", "test"], ["open_app", ""], None,
+])
+def test_reject_bad_launch_records(record):
+    assert flow_desktop.launch_command(record) is None
+
+
+def test_command_capability_and_owned_launch_ack(quick_client, monkeypatch):
+    import websockets
+
+    client, desk, _, transport = quick_client
+    client.ws_url = "ws://unused.invalid/v1/session"
+    client.screen_w, client.screen_h = 800, 600
+    client._hydrate_saved_settings_to_backend = client._sync_runtime_config_from_backend = Mock()
+    client.owns_backend = False
+    assert "quick_launch_ack_v1" not in client.extra_capabilities
+    client.owns_backend = True
+    sent = []
+    completed = asyncio.Event()
+    item = {"mode": "drive", "cmd_id": "launch", "flow_task": "5", "launch": ["open_url", "https://example.org"]}
+
+    async def execute(cmd, frame):
+        assert cmd.verb == "open_url" and frame is None
+        desk.front = desk.origin
+        return SimpleNamespace(ok=True)
+
+    client.executor.execute = AsyncMock(side_effect=execute)
+    apps = transport.flow_desktop.local_apps
+    monkeypatch.setattr(apps, "Windows", lambda: SimpleNamespace(matches=lambda hwnd, app: app == apps.BROWSER))
+
+    class Socket:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            client.stop_flag.set()
+
+        async def send(self, payload):
+            if isinstance(payload, str):
+                sent.append(json.loads(payload))
+                if sent[-1]["type"] == "computer.command.results":
+                    completed.set()
+
+        async def __aiter__(self):
+            yield json.dumps({"type": "computer.commands", "data": {"cmds": [
+                {**item, "mode": "dry-run"}, {**item, "flow_task": "expired"},
+                {"mode": "drive", "line": 'open_url "https://example.org"'},
+                {"mode": "drive", "flow_task": "expired", "line": 'type "old"'},
+                item, item,
+            ]}})
+            await completed.wait()
+            yield json.dumps({"type": "quick.answer", "data": {"text": "进行中", "partial": True}})
+
+    monkeypatch.setattr(websockets, "connect", lambda *_args, **_kwargs: Socket())
+    monkeypatch.setitem(sys.modules, "sounddevice", None)
+    monkeypatch.setattr(transport.ms, "_ensure_loopback_no_proxy", lambda: None)
+    monkeypatch.setattr(transport.ms, "capture_windows_screen", lambda **kwargs: shot((55, 52)))
+    asyncio.run(asyncio.wait_for(client._network_main(), timeout=3))
+    assert "quick_launch_ack_v1" in sent[0]["data"]["capabilities"]
+    results = next(e["data"]["results"] for e in sent if e["type"] == "computer.command.results")
+    assert [r["ok"] for r in results] == [False, False, False, False, True, False]
+    assert results[3]["error"] == "superseded" and results[4]["cmd_id"] == "launch"
+    assert ("aside_answer", {"text": "进行中", "partial": True}) in list(client.ui_queue.queue)
+    client.executor.execute.assert_awaited_once()
+
+
+def test_unknown_launch_does_not_rebind_to_an_arbitrary_foreground(monkeypatch):
+    run, desk = dock_run()
+    assert run._bind()
+    original = run.anchor
+    seen = []
+    monkeypatch.setattr(
+        flow_desktop.local_apps, "Windows",
+        lambda: SimpleNamespace(matches=lambda hwnd, app: seen.append(app.processes) or False),
+    )
+    desk.front = (802, 57)
+    run.after_launch(SimpleNamespace(verb="open_app", args={"text": "Example.EXE"}))
+    assert run.lost() and run.anchor == original and seen == [("example.exe",)]
+
+
+@pytest.mark.parametrize("cancel", [True, False])
+def test_launch_wait_can_be_cancelled_without_retry(quick_client, monkeypatch, cancel):
+    client, desk, _, transport = quick_client
+    run = client.flow
+    apps = transport.flow_desktop.local_apps
+    windows = SimpleNamespace(matches=lambda hwnd, app: hwnd == desk.origin[0] and "notepad.exe" in app.processes)
+    monkeypatch.setattr(apps, "Windows", lambda: windows)
+
+    async def check():
+        item = {"mode": "drive", "cmd_id": "7", "flow_task": "5", "launch": ["open_app", "记事本"]}
+        job = asyncio.create_task(client.execute_launch(item))
+        await asyncio.sleep(0)
+        assert not job.done()
+        if cancel:
+            client._end_flow()
+        else:
+            desk.front = desk.origin
+        return await asyncio.wait_for(job, 1.0)
+
+    assert asyncio.run(check()) == ((False, "superseded") if cancel else (True, None))
+    assert run.stop.is_set() if cancel else run.anchor[:2] == desk.origin
+    client.executor.execute.assert_awaited_once()
 
 
 def test_owner_task_and_mode_gate_each_action_and_unknown_effect_closes_run():

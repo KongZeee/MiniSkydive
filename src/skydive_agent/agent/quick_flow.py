@@ -386,6 +386,8 @@ class Receipts:
             status = "waiting"
         if status not in ("verified", "missing", "takeover", "waiting", "unknown", "partial"):
             status = "unknown"
+        if status == "verified" and record[0] == "press" and receipt.get("sent") is not True:
+            status = "unknown"
         if receipt.get("sent") is True or status in ("unknown", "partial"):
             self.dispatched += 1
         self.pending = status in ("unknown", "partial")

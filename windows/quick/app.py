@@ -645,9 +645,16 @@ class Bridge(QObject):
                 self.aside(data["kind_name"], data["text"])
             return
         if kind == "aside_answer":
-            if not self.hidden:
-                self.changed.emit("say", data or ("问答超时或不可用，原任务不受影响。" if self.config["zh"]
-                                                  else "Answer unavailable. Your task is unaffected."))
+            if not self.hidden and not self.closed and self.draining is None:
+                answer = data if isinstance(data, dict) else {"text": data}
+                if answer.get("partial"):
+                    if answer.get("text"):
+                        self.changed.emit("answer_delta", answer["text"])
+                else:
+                    self.changed.emit("say", answer.get("text") or (
+                        "问答超时或不可用，原任务不受影响。" if self.config["zh"]
+                        else "Answer unavailable. Your task is unaffected."
+                    ))
             return
         if kind == "interrupted":
             if self.draining == data:
@@ -899,7 +906,7 @@ class Bridge(QObject):
                 screens, key=lambda s: abs(s.geometry().x() - bounds[0]) + abs(s.geometry().y() - bounds[1])
             )
         if w.screen() != target:
-            self.changed.emit("clear", True)
+            self.changed.emit("clear_overlay", True)
             w.setScreen(target)
             self.windows["overlay"].setScreen(target)
         if w.geometry() != target.geometry():

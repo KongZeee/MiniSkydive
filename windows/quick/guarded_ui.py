@@ -117,6 +117,19 @@ class Desktop:
         child = self.user.WindowFromPoint(wt.POINT(x, y))
         return self.user.GetAncestor(child, 2) if child else None
 
+    def identity(self, hwnd):
+        pid = wt.DWORD()
+        if hwnd and self.user.GetWindowThreadProcessId(wt.HWND(hwnd), ct.byref(pid)):
+            return hwnd, pid.value
+        return None
+
+    def owned_by(self, pair, destination):
+        hwnd, pid = pair
+        if pid == os.getpid():
+            return False
+        owner = self.identity(self.user.GetWindow(wt.HWND(hwnd), 4))  # GW_OWNER
+        return bool(owner and owner[1] == pid and owner == destination)
+
     def key_down(self, button):
         return bool(self.user.GetAsyncKeyState(button) & 0x8000)
 
@@ -225,13 +238,28 @@ class Navigation:
             self.confirmed.clear()
             self.position = 0
 
+    def _same_target(self):
+        state = self.desktop.state()
+        if state == self.anchor:
+            return True
+        if (
+            state and state[:2] == self.anchor[:2] and hasattr(self.desktop, "motion_at")
+            and not any(self.desktop.key_down(button) for button in (1, 2, 4, 5, 6))
+        ):
+            position = self.desktop.pointer()
+            if position and self.desktop.motion_at(position, state[2]) is True:
+                self.anchor = state
+                return True
+        self.cancel.set()
+        return False
+
     def is_set(self):
         return (
             self.cancel.is_set()
             or (self.stop is not None and self.stop.is_set())
             or not self.anchor
             or time.monotonic() >= self.expires
-            or self.desktop.state() != self.anchor
+            or not self._same_target()
         )
 
     def wait(self, seconds):

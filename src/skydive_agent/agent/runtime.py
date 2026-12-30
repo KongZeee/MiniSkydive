@@ -13,6 +13,7 @@ import json
 import math
 import re
 import time
+from contextlib import aclosing, nullcontext
 from typing import Any, Awaitable, Callable
 
 import httpx
@@ -45,10 +46,11 @@ from .quick_icons import ICON_SYSTEM, tool_icons
 from .quick_flow import FlowParser, Receipts, direct_plan, eligible, observe_stream, office_kind, repeat_count, rules as flow_rules
 from .quick_observe import blank_content, click_change, loading_transition, same_display, selection_evidence, single_click
 from .quick_palette import COLOR_SYSTEM, find_palette
+from .quick_reply import ScreenAnswer, screen_messages, screen_question
 from .quick_plan import (
     CHOICE_SYSTEM, FIELD_SYSTEM, QUICK_SYSTEM, SELECTION_SYSTEM, QuickParser, compact_messages,
-    canvas_task, empty_content_goal, independent, intention_only, literal_field, requested_tool, selection_targets,
-    stated_number, suitable, visual_choice,
+    canvas_task, empty_content_goal, independent, independent_context, intention_only, literal_field, requested_tool,
+    selection_targets, stated_number, suitable, visual_choice,
 )
 from .reflector import PostActionReflector, relative_change
 
@@ -151,6 +153,7 @@ class SkyDiveRuntime:
         self._typing_clear.set()
         self._manual_clear = asyncio.Event()
         self._manual_clear.set()
+        self._pause_epoch = 0
         self._last_reflection: ReflectionDecision | None = None
         self._started_at = time.time()
         self._tasks_processed = 0
@@ -617,18 +620,21 @@ class SkyDiveRuntime:
     def set_soft_pause(self, paused: bool) -> None:
         """Pause/resume action dispatch immediately when user starts speaking (barge-in) without losing KV cache."""
         if paused:
+            self._pause_epoch += 1
             self._resume_event.clear()
         else:
             self._resume_event.set()
 
     def hold_for_typing(self, active: bool) -> None:
         if active:
+            self._pause_epoch += 1
             self._typing_clear.clear()
         else:
             self._typing_clear.set()
 
     def hold_manually(self, active: bool) -> None:
         if active:
+            self._pause_epoch += 1
             self._manual_clear.clear()
         else:
             self._manual_clear.set()
@@ -983,16 +989,72 @@ class SkyDiveRuntime:
         except Exception:
             return 1.0
 
-    async def _prepare_next_frame(self, *, after_input: float | None = None) -> ScreenFrame | None:
+    async def _stable_quick_frame(
+        self, before: ScreenFrame, after_input: float, epoch: int, point: tuple[int, int] | None,
+    ) -> ScreenFrame | None:
+        """Return only a changed, twice-observed view. This is not evidence of success."""
+        def allowed() -> bool:
+            return bool(
+                self._pause_epoch == epoch and not self.dispatch_paused() and not self._cancel_event.is_set()
+                and not self._live_speech_event.is_set() and not self._live_stream_frames
+                and self._pull_after_wait and self._pull_after_wait() and self._fresh_frame_provider
+            )
+
+        def changed(frame: ScreenFrame) -> bool:
+            if blank_content(frame) is not False or blank_content(before) is None:
+                return False
+            if point is not None:
+                return click_change(before, frame, point) in ("changed", "replaced")
+            return self._visual_diff_ratio(before.jpeg_bytes, frame.jpeg_bytes) >= 0.04
+
+        previous = None
+        for delay in (0.055, 0.045):
+            await asyncio.sleep(delay)
+            if not allowed() or self._fresh_frame_provider is None:
+                return None
+            requested = time.time()
+            frame = self._fresh_frame_provider(self._frame_seq + 1)
+            if inspect.isawaitable(frame):
+                frame = await frame
+            if (
+                not allowed() or frame is None or not same_display(before, frame)
+                or frame.ts < requested or frame.ts <= max(before.ts, after_input)
+                or frame.ts > time.time() + 0.05
+            ):
+                return None
+            if previous is not None:
+                if frame.ts > previous.ts and frame.jpeg_bytes == previous.jpeg_bytes:
+                    return frame
+                return None
+            if frame.jpeg_bytes == before.jpeg_bytes or not await asyncio.to_thread(changed, frame):
+                return None
+            previous = frame
+        return None
+
+    async def _prepare_next_frame(
+        self, *, after_input: float | None = None, before: ScreenFrame | None = None,
+        epoch: int = 0, point: tuple[int, int] | None = None,
+    ) -> ScreenFrame | None:
         """Overlap the post-action settle/capture with the remainder of the current stream.
 
         A draft frame is never committed here. The caller discards it if the model emits
         another action or the stream stalls. No speculative model or input requests.
         """
+        settle = self.cfg.agent.post_action_settle_ms / 1000.0
+        deadline = time.monotonic() + settle
+        if before is not None and after_input is not None:
+            try:
+                async with asyncio.timeout(settle):
+                    frame = await self._stable_quick_frame(before, after_input, epoch, point)
+            except Exception:  # noqa: BLE001 - optional capture callbacks can use provider-specific errors.
+                frame = None  # An optional probe cannot replace the normal confirmation path.
+            if frame is not None:
+                return frame
         try:
-            await asyncio.sleep(self.cfg.agent.post_action_settle_ms / 1000.0)
+            await asyncio.sleep(max(0.0, deadline - time.monotonic()))
             if (
-                self._cancel_event.is_set() or not self._resume_event.is_set()
+                self._cancel_event.is_set() or self.dispatch_paused()
+                or (before is not None and self._pause_epoch != epoch)
                 or self._live_stream_frames or self._live_speech_event.is_set()
                 or self._pull_after_wait is None or not self._pull_after_wait()
                 or self._fresh_frame_provider is None
@@ -1096,7 +1158,14 @@ class SkyDiveRuntime:
 
     # ------------------------------------------------------------ core loop
     async def _check_model_limit(self) -> None:
-        srv_len = await self.llm.detect_max_model_len()  # type: ignore[attr-defined]
+        provider = self.cfg.llm.base_url, self.cfg.llm.model
+        try:
+            srv_len = await self.llm.detect_max_model_len()  # type: ignore[attr-defined]
+        except Exception:  # noqa: BLE001 - arbitrary third-party limit probes are best effort.
+            # Discovery is optional and an overlapped task must never leak an exception.
+            return
+        if provider != (self.cfg.llm.base_url, self.cfg.llm.model):
+            return
         eff = self.memory.set_server_max_model_len(srv_len)
         if srv_len is not None:
             print(
@@ -1124,7 +1193,11 @@ class SkyDiveRuntime:
             self.duplex_control and self.track_action_wait and not instant_clear
             and getattr(self.llm, "use_direct_qwen", lambda: False)()
         )
-        if not instant_clear and not self._server_len_checked:
+        quick_windows = (
+            self.quick_flow and self.duplex_control and self.track_action_wait and self._resolved_target() == "windows"
+            and not (instant_clear or proactive_watch or early_partial) and source in ("text", "voice")
+        )
+        if not instant_clear and not quick_windows and not self._server_len_checked:
             self._server_len_checked = True
             if hasattr(self.llm, "detect_max_model_len"):
                 # A short fresh request can overlap discovery. Restored history needs
@@ -1253,6 +1326,10 @@ class SkyDiveRuntime:
         ):
             flow_hint = flow_rules(goal)
         direct = direct_plan(goal) if flow_hint and self.quick_direct and not opening_note and not self.quick_correction else []
+        screen_query = (
+            bool(flow_hint) and not direct and not self.quick_correction and not opening_note and not early_partial
+            and not _NEEDS_EARLIER_VIEWS.search(goal) and screen_question(goal)
+        )
         number_change = (
             relative_change(goal) if quick_qwen and track_wait and source == "text" and self.guarded_navigation
             and not instant_clear and not opening_note and not _TIMED_GOAL.search(goal)
@@ -1276,6 +1353,9 @@ class SkyDiveRuntime:
                     yield m["content"]
 
         standalone = (quick_task or live_candidate) and independent(goal, prior_requests())
+        fresh_answer = screen_query and (
+            not self.memory.stats()["kept_turns"] or independent_context(goal, prior_requests())
+        )
         verify_choice = (
             paused_desktop and quick_qwen and not opening_note and not _TIMED_GOAL.search(goal)
             and hasattr(self.llm, "read_screen_json") and visual_choice(goal, prior_requests())
@@ -1554,6 +1634,22 @@ class SkyDiveRuntime:
                     )
                 if latest_attached is not None:
                     self._last_visual_seq_seen = latest_attached.seq
+                use_flow = (
+                    flow_hint and latest_attached is not None and not (focus_choice or focus_selection or canvas_mode)
+                    and not field and not targets and not flow.halted and not flow.artifact and not from_reflect
+                    and (step == 1 or quick_plan or flow.confirmed)
+                )
+                local_records = direct if step == 1 and use_flow else []
+                answer_only = fresh_answer and step == 1 and use_flow
+                if quick_windows and not local_records and not self._server_len_checked:
+                    # Local UIA plans need no server. Start discovery with the first real
+                    # model turn, retaining the context bound before building a long prompt.
+                    self._server_len_checked = True
+                    if hasattr(self.llm, "detect_max_model_len"):
+                        if len(goal) <= 256 and not self.quick_correction and not self.memory.stats()["kept_turns"]:
+                            self._model_limit_task = asyncio.create_task(self._check_model_limit())
+                        else:
+                            await self._check_model_limit()
                 post_action_stale_note = ""
                 ephemeral_probe = step == 1 and (proactive_watch or early_partial)
 
@@ -1580,7 +1676,9 @@ class SkyDiveRuntime:
                         st = self.memory.stats()
                         self.history.log_eviction(st["evicted_turns"], st["kept_turns"], st["estimated_tokens"])
                     action_messages = None
-                    if canvas_mode:
+                    if answer_only:
+                        action_messages = screen_messages(goal, latest_attached)
+                    elif canvas_mode:
                         action_messages = compact_messages(fast_user_text, latest_attached, [])
                     elif (compact_task and quick_plan or focus_selection) and latest_attached is not None:
                         action_messages = compact_messages(fast_user_text, latest_attached, all_steps)
@@ -1589,7 +1687,7 @@ class SkyDiveRuntime:
                         visual_limit = 1 if live_first and step == 1 and latest_attached is not None else recent_visual_turns
                         action_messages = self.memory.messages(recent_visual_turns=visual_limit)
 
-                if quick_plan or focus_selection or canvas_mode:
+                if (quick_plan or focus_selection or canvas_mode) and not answer_only:
                     # Keep the full planner and verifier prompts in memory. Only the
                     # fast request gets the short action grammar.
                     system = FIELD_SYSTEM if field else SELECTION_SYSTEM if focus_selection else QUICK_SYSTEM
@@ -1624,13 +1722,10 @@ class SkyDiveRuntime:
                         [*content, {"type": "text", "text": correction}] if isinstance(content, list)
                         else content + correction
                     )}
-                use_flow = (
-                    flow_hint and latest_attached is not None and not (focus_choice or focus_selection or canvas_mode)
-                    and not field and not targets and not flow.halted and not flow.artifact and not from_reflect
-                    and (step == 1 or quick_plan or flow.confirmed)
-                )
-                local_records = direct if step == 1 and use_flow else []
-                if use_flow:
+                if answer_only:
+                    use_flow = False
+                    parser = ScreenAnswer()
+                elif use_flow:
                     # Append only to the proposed action request. Never put untrusted
                     # browser data in the system prompt or make it an instruction.
                     action_messages[0] = {"role": "system", "content": QUICK_SYSTEM + flow_hint}
@@ -1660,21 +1755,31 @@ class SkyDiveRuntime:
                 raw_chunks: list[str] = []
                 step_results: list[ActionResult] = []
                 cmd_queue: asyncio.Queue[ActionCommand | None] = asyncio.Queue()
-                stream_finished = False
+                stream_finished = asyncio.Event()
                 settled_frame = None
                 next_capture: asyncio.Task[ScreenFrame | None] | None = None
                 prepared_frame = None
+                capture_epoch = self._pause_epoch
                 action_finished = None
                 nav_outcome = None
                 blocked_repeat = False
                 numeric_result = ""
                 pending_answer = None
                 intermediate: list[ScreenFrame] = []
+                allow_early_frame = (
+                    quick_windows and paused_desktop and not had_live_motion and not self.live_fast_action
+                    and not (canvas_mode or targets or field or focus_choice or number_change or self.quick_correction)
+                    and not _TIMED_GOAL.search(goal) and before_input is not None
+                    and before_input.display_id is not None and before_input.display_bounds is not None
+                    and 180 <= self.cfg.agent.post_action_settle_ms <= 250
+                )
 
                 async def executor_worker(
                     use_flow=use_flow, latest_attached=latest_attached, step_results=step_results, step=step,
+                    before_input=before_input, allow_early_frame=allow_early_frame, targets=targets, canvas_mode=canvas_mode,
+                    stream_finished=stream_finished, cmd_queue=cmd_queue,
                 ) -> None:
-                    nonlocal settled_frame, next_capture, action_finished, nav_outcome, inputs_completed
+                    nonlocal settled_frame, next_capture, action_finished, nav_outcome, inputs_completed, capture_epoch
                     nonlocal blocked_repeat, pending_answer, numeric_result
                     while True:
                         cmd = await cmd_queue.get()
@@ -1812,7 +1917,7 @@ class SkyDiveRuntime:
                                             settled_frame = await asyncio.wait_for(
                                                 self._wait_for_settled_change(
                                                     self._latest_frame,
-                                                    lambda: stream_finished and cmd_queue.qsize() == 1,
+                                                    lambda: stream_finished.is_set() and cmd_queue.qsize() == 1,
                                                 ),
                                                 timeout=wait_ms / 1000.0,
                                             )
@@ -1842,8 +1947,14 @@ class SkyDiveRuntime:
                             await self.wait_for_dispatch()
                             origin = latest_attached if use_flow and latest_attached is not None else self._latest_frame
                             res = await self.executor.execute(cmd, origin)
-                        if self.quick_flow and not res.ok and res.error in ("desktop_taken_over", "visual_target_changed"):
+                        if self.quick_flow and not res.ok and (
+                            res.error in ("desktop_taken_over", "visual_target_changed", "launch_unverified")
+                            or cmd.verb in ("open_app", "open_url")
+                        ):
                             nav_outcome = res.error
+                            if cmd.verb in ("open_app", "open_url") and res.error != "desktop_taken_over":
+                                # A lost or superseded launch ACK must not prompt another launch.
+                                nav_outcome = "launch_unverified"
                             await self._emit("action.result", step=step, **res.to_dict())
                             return
                         if cmd.verb == "nav" and not res.ok:
@@ -1859,8 +1970,12 @@ class SkyDiveRuntime:
                             "say", "done", "noop", "wait", "escalate", *_OVERLAY_VERBS,
                         ):
                             inputs_completed += 1
+                        point = single_click(goal, cmd) if allow_early_frame else None
+                        early_frame = allow_early_frame and not self.dispatch_paused() and (
+                            cmd.verb in ("hotkey", "press", "type", "scroll") or point is not None
+                        )
                         if (
-                            track_wait and source == "text" and not stream_finished and not canvas_mode
+                            track_wait and source == "text" and (not stream_finished.is_set() or early_frame) and not canvas_mode
                             and len(step_results) == 1 and res.ok and not res.error
                             and cmd.verb in ("click", "double_click", "open_app", "open_url", "hotkey", "press", "type", "scroll")
                             and self._pull_after_wait is not None and self._pull_after_wait()
@@ -1868,8 +1983,13 @@ class SkyDiveRuntime:
                             and self.cfg.agent.post_action_settle_ms > 0
                         ):
                             action_finished = time.monotonic()
+                            capture_epoch = self._pause_epoch
                             next_capture = asyncio.create_task(
-                                self._prepare_next_frame(after_input=res.finished_at if targets else None)
+                                self._prepare_next_frame(
+                                    after_input=res.finished_at if targets or early_frame else None,
+                                    before=before_input if early_frame else None, epoch=capture_epoch,
+                                    point=point,
+                                )
                             )
                         await self._emit("action.result", step=step, **res.to_dict())
                         if cmd.verb == "say" and str(cmd.args.get("text", "")).strip():
@@ -1897,37 +2017,37 @@ class SkyDiveRuntime:
                         # Disarm the deadline before dispatching the first command.
                         async with asyncio.timeout(self.cfg.llm.timeout_s if track_wait else None) as deadline:
                             stream = self.llm.stream_fast_action
-                            if quick_task or use_flow or (live_first and step == 1):
+                            if quick_task or use_flow or answer_only or (live_first and step == 1):
                                 stream = getattr(self.llm, "stream_quick_action", stream)
                             response = stream(action_messages)
                             if use_flow:
                                 response = observe_stream(response, worker, parser)
-                            async for delta in response:
-                                if self._cancel_event.is_set():
-                                    break
-                                if waiting_since is not None and delta:
-                                    if not use_flow:
-                                        deadline.reschedule(None)
-                                    waiting_since = None
-                                    await self._emit("action.wait", step=step, waiting=False)
-                                if use_flow and delta:
-                                    deadline.reschedule(asyncio.get_running_loop().time() + self.cfg.llm.timeout_s)
-                                raw_chunks.append(delta)
-                                for cmd in parser.feed(delta):
-                                    cmd_queue.put_nowait(cmd)
-                                if isinstance(parser, FlowParser) and (parser.sealed or parser.blocked):
-                                    # A complete terminal line seals the list. Don't wait
-                                    # for usage, trailing narration, or a slow SSE trailer.
-                                    if hasattr(response, "aclose"):
-                                        await response.aclose()
-                                    break
+                            # Close the upstream generator on an early seal, parser error or cancellation.
+                            async with aclosing(response) if hasattr(response, "aclose") else nullcontext():
+                                async for delta in response:
+                                    if self._cancel_event.is_set():
+                                        break
+                                    if waiting_since is not None and delta:
+                                        if not use_flow and not answer_only:
+                                            deadline.reschedule(None)
+                                        waiting_since = None
+                                        await self._emit("action.wait", step=step, waiting=False)
+                                    if (use_flow or answer_only) and delta:
+                                        deadline.reschedule(asyncio.get_running_loop().time() + self.cfg.llm.timeout_s)
+                                    raw_chunks.append(delta)
+                                    for cmd in parser.feed(delta):
+                                        cmd_queue.put_nowait(cmd)
+                                    if answer_only and not self.dispatch_paused() and (preview := parser.preview()):
+                                        await self._emit("quick.caption", text=preview)
+                                    if isinstance(parser, FlowParser) and (parser.sealed or parser.blocked):
+                                        break
                         if waiting_since is not None and not self._cancel_event.is_set():
                             raise RuntimeError("Model returned no action content")
                         if not self._cancel_event.is_set():
                             for cmd in parser.flush():
                                 cmd_queue.put_nowait(cmd)
                     cmd_queue.put_nowait(None)
-                    stream_finished = True
+                    stream_finished.set()
                     await worker
                     if next_capture is not None:
                         prepared_frame = await next_capture
@@ -1968,6 +2088,8 @@ class SkyDiveRuntime:
                 ttft_ms = 0.0 if bypass else self.llm.last_ttft_ms
                 self.memory.record_usage(fast_usage)
                 raw_action_text = "".join(raw_chunks).strip() or "noop"
+                if answer_only:
+                    raw_action_text = "\n".join(r.command.raw for r in step_results) or "noop"
                 if isinstance(parser, CanvasParser):
                     if parser.seen:
                         previous_marks = parser.seen
@@ -2127,7 +2249,14 @@ class SkyDiveRuntime:
                 fast_escalated = any(r.command.verb == "escalate" for r in step_results)
                 if had_gui_action:
                     any_gui_executed_in_task = True
-                if had_gui_action and not is_pure_wait and self.cfg.agent.post_action_settle_ms > 0 and not self.cfg.agent.dry_run:
+                if quick_windows and had_gui_action and self.dispatch_paused():
+                    await self.wait_for_dispatch()
+                if capture_epoch != self._pause_epoch:
+                    prepared_frame = None
+                if (
+                    had_gui_action and not is_pure_wait and self.cfg.agent.post_action_settle_ms > 0
+                    and not self.cfg.agent.dry_run and prepared_frame is None
+                ):
                     elapsed = time.monotonic() - action_finished if action_finished is not None else 0.0
                     remaining = self.cfg.agent.post_action_settle_ms / 1000.0 - elapsed
                     if remaining > 0:
@@ -2153,7 +2282,7 @@ class SkyDiveRuntime:
                         prepared_frame is not None and -0.05 <= time.time() - prepared_frame.ts < 0.35
                         and self._pull_after_wait is not None and self._pull_after_wait()
                         and not self._live_stream_frames and not self._live_speech_event.is_set()
-                        and self._resume_event.is_set()
+                        and not self.dispatch_paused()
                     ):
                         post_frame = self._store_captured_frame(prepared_frame, f"after_step_{step}")
                     elif refresh_wait and settled_frame is not None:

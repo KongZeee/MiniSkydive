@@ -8,6 +8,7 @@ Item {
     implicitWidth: 20
     implicitHeight: 20
     readonly property var paths: ({
+        transcript:"M5 4 H19 Q21 4 21 6 V17 Q21 19 19 19 H5 Q3 19 3 17 V6 Q3 4 5 4 Z M7 9 H17 M7 14 H10 M13 14 H17",
         mic:"M9 5.5 A3 3 0 0 1 15 5.5 L15 11 A3 3 0 0 1 9 11 Z M5.5 10.5 L5.5 11 A6.5 6.5 0 0 0 18.5 11 L18.5 10.5 M12 17.5 V21 M9 21 H15",
         muted:"M9 6 V5.5 A3 3 0 0 1 15 5.5 V11 M9 10 V11 A3 3 0 0 0 13 13.85 M5.5 10.5 A6.5 6.5 0 0 0 15.8 16 M18.4 12 L18.5 10.5 M12 17.5 V21 M9 21 H15 M3 3 L21 21",
         history:"M3 10 A9 9 0 1 1 4.7 17.3 M3 5 V10 H8 M12 7 V12 L15.5 14.5",

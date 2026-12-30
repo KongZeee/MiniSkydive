@@ -10,8 +10,8 @@ import threading
 from pathlib import Path
 from urllib.request import Request
 
-import guarded_ui
 import flow_desktop
+import guarded_ui
 import miniskydive_win as ms
 import model_catalog
 import model_profiles
@@ -174,7 +174,11 @@ class Client(ms.MiniSkydiveWindowsClient):
     No Tk window / Tk timer is constructed. Connect only on a user request.
     """
 
-    extra_capabilities = ("action_wait", "guarded_navigation", "duplex_control", "quick_flow_v1")
+    @property
+    def extra_capabilities(self):
+        caps = ("action_wait", "guarded_navigation", "duplex_control", "quick_flow_v1")
+        return (*caps, "quick_launch_ack_v1", "quick_caption_v1") if getattr(self, "owns_backend", False) else caps
+
     flow = None
     allow_flow = False
     allow_direct = False
@@ -201,8 +205,10 @@ class Client(ms.MiniSkydiveWindowsClient):
         self.flow = self.prior_window = None
         self.dock_hwnd = 0
         self.origin_x, self.origin_y, self.screen_w, self.screen_h = ms.get_windows_primary_bounds()
-        self.executor = ms.WindowsExecutor(coord_space="pixel", display_target="auto")
-        self.executor.input_cancelled = self.input_blocked
+        # Quick acknowledges launches on observed foreground readiness, so it
+        # does not need the legacy executor's unconditional post-launch sleep.
+        self.executor = ms.WindowsExecutor(coord_space="pixel", display_target="auto", app_open_wait_ms=0)
+        self.executor.input_cancelled = self._input_cancelled
         self.options(preferences())
         self.proc = None
         self.runner = None
@@ -300,6 +306,18 @@ class Client(ms.MiniSkydiveWindowsClient):
     def input_blocked(self):
         return self.control_hold or self.voice_hold or self.manual_hold or bool(self.typing_task) or self.stop_flag.is_set()
 
+    def _input_cancelled(self):
+        return self.input_blocked() or flow_desktop.dispatch_cancelled()
+
+    def _veto(self, run):
+        # No input has been sent. An interjection during a capture or handoff
+        # invalidates just that observation, not the user's desktop ownership.
+        if run is not self.flow or run.stop.is_set() or self.control_hold or self.stop_flag.is_set():
+            return False, "superseded"
+        if self.voice_hold or self.manual_hold or self.typing_task:
+            return False, "visual_target_changed"
+        return False, "desktop_taken_over"
+
     def _post_net(self, kind, payload):
         if kind == "json" and payload.get("type") == "input.text.append":
             if self.control_hold:
@@ -350,8 +368,12 @@ class Client(ms.MiniSkydiveWindowsClient):
                 }))
             return True
         if kind == "quick.answer":
+            if data.get("task_id") and (not self.flow or self.flow.task_id != data["task_id"] or self.input_blocked()):
+                return True
             if not self.control_hold:
-                self.ui_queue.put(("aside_answer", str(data.get("text") or "")))
+                self.ui_queue.put(("aside_answer", {
+                    "text": str(data.get("text") or ""), "partial": bool(data.get("partial")),
+                }))
             return True
         if kind == "quick.aside":
             if not self.control_hold:
@@ -385,10 +407,54 @@ class Client(ms.MiniSkydiveWindowsClient):
             return True
         return False
 
-    async def _execute_frame_action(self, parsed, target, frames, frame_seq):
-        if self.input_blocked():
-            return False, "superseded"
+    def owns_command(self, item):
         run = self.flow
+        return bool(
+            self.owns_backend and self.allow_flow and run and not run.closed and not run.stop.is_set()
+            and item.get("flow_task") == run.task_id and item.get("mode") == "drive"
+        )
+
+    async def execute_launch(self, item):
+        run = self.flow
+        cid = item.get("cmd_id")
+        if (
+            not self.owns_command(item)
+            or "flow" in item or "line" in item or not isinstance(cid, str) or not cid
+            or cid in run.launch_ids or len(run.launch_ids) >= 24
+        ):
+            return False, "launch_unverified"
+        action = flow_desktop.launch_command(item.get("launch"))
+        if not action:
+            return False, "launch_unverified"
+        if run.lost():
+            return self._veto(run)
+        run.launch_ids.add(cid)
+        if self.navigation:
+            self.navigation.anchor = None
+        # Recheck after resolving a name or shortcut, immediately before
+        # handing it to Windows. An uncertain launch is never retried here.
+        with flow_desktop.checked_dispatch(run.lost):
+            result = await self.executor.execute(action, None)
+        if run.is_set():
+            return False, "superseded"
+        if run.activity.intervened:
+            run.stop_reason = "input"
+            return False, "desktop_taken_over"
+        if not result.ok:
+            return False, "launch_unverified"
+        run.after_launch(action)
+        if await run.confirm_launch():
+            return True, None
+        if run.is_set():
+            return False, "superseded"
+        if run.stop_reason in ("input", "window"):
+            return False, "desktop_taken_over"
+        return False, "launch_unverified"
+
+    async def _execute_frame_action(self, parsed, target, frames, frame_seq):
+        run = self.flow
+        if self.input_blocked():
+            return self._veto(run) if run else (False, "superseded")
         if run and run.refresh_required and parsed.verb in ("click", "double_click", "right_click", "drag",
                                                            "hotkey", "type", "press", "scroll", "nav"):
             run.refresh_required = False
@@ -397,7 +463,7 @@ class Client(ms.MiniSkydiveWindowsClient):
             return False, "visual_target_changed"
         if run and parsed.verb in ("click", "double_click", "right_click"):
             if run.lost():
-                return False, "desktop_taken_over"
+                return self._veto(run)
             try:
                 current = await asyncio.to_thread(
                     run.vision.target_current, frames.observed(frame_seq), parsed.args["x"], parsed.args["y"],
@@ -405,50 +471,63 @@ class Client(ms.MiniSkydiveWindowsClient):
             except Exception:  # noqa: BLE001 - any capture provider failure must veto the click
                 current = False
             if run.lost():
-                return False, "desktop_taken_over"
-            if not current:
+                return self._veto(run)
+            if not current or run.refresh_required:
+                run.refresh_required = False
                 return False, "visual_target_changed"
         if run and parsed.verb in ("type", "hotkey", "press") and not await asyncio.to_thread(run._bind):
-            return False, "desktop_taken_over"
+            return self._veto(run)
+        if run and run.refresh_required and parsed.verb in ("type", "hotkey", "press"):
+            # A complete pause/resume can race the asynchronous foreground handoff.
+            run.refresh_required = False
+            return False, "visual_target_changed"
         chain = self.navigation
         if parsed.verb == "nav":
+            if run and run.lost():
+                return self._veto(run)
             if not chain or self.live_on or self.stop_flag.is_set() or not self.allow_navigation:
                 return False, "nav_interrupted"
             return await asyncio.to_thread(chain.select, parsed.args["text"])
-        hwnd = None
+        destination = hwnd = None
         if chain:
             chain.anchor = None
-            if parsed.verb == "click" and parsed.args.get("button", "left") == "left":
-                frame = frames.lookup(frame_seq)
-                if frame and frame.display_bounds and frame.width > 0 and frame.height > 0:
-                    try:
-                        desktop = guarded_ui.Desktop()
-                        point = ms.map_windows_coords(
-                            parsed.args["x"], parsed.args["y"], frame=frame, primary_bounds=frame.display_bounds,
-                        )
-                        hwnd = desktop.point(*point)
-                    except (ValueError, OSError, TypeError):
-                        pass  # Optional targeting cannot fail the primary click.
+        if (run or chain) and parsed.verb in ("click", "double_click", "right_click", "mouse_down", "drag"):
+            frame = frames.lookup(frame_seq)
+            if frame and frame.display_bounds and frame.width > 0 and frame.height > 0:
+                try:
+                    desktop = run.desktop if run else guarded_ui.Desktop()
+                    x, y = ("x1", "y1") if parsed.verb == "drag" else ("x", "y")
+                    point = ms.map_windows_coords(
+                        parsed.args[x], parsed.args[y], frame=frame, primary_bounds=frame.display_bounds,
+                    )
+                    clicked = desktop.point(*point)
+                    if run:
+                        destination = desktop.identity(clicked)
+                        if not destination or destination[1] == os.getpid():
+                            return False, "visual_target_changed"
+                    if chain and parsed.verb == "click" and parsed.args.get("button", "left") == "left":
+                        hwnd = clicked
+                except (ValueError, OSError, TypeError):
+                    if run:
+                        return False, "visual_target_changed"
         if self.input_blocked():
-            return False, "superseded"
-        if run and parsed.verb in ("open_app", "open_url"):
-            if run.lost():
-                return False, "desktop_taken_over"
-            result = await super()._execute_frame_action(parsed, target, frames, frame_seq)
-            if result[0] and run is self.flow:
-                run.after_launch(parsed)
-        elif run and parsed.verb not in (
+            return self._veto(run) if run else (False, "superseded")
+        if run and parsed.verb not in (
             "wait", "say", "done", "noop", "escalate", "pen", "marker", "label", "caption", "clear",
         ):
             if run.lost():
-                return False, "desktop_taken_over"
-            with run.injecting():
+                return self._veto(run)
+            with run.injecting(destination):
                 result = await super()._execute_frame_action(parsed, target, frames, frame_seq)
-                if result[0] and run is self.flow:
-                    run.after_external_input()
+                if run.revoked:
+                    return False, "desktop_taken_over"
+                if result[0] and not run.after_external_input(destination):
+                    # The OS may already have received the action. Never let
+                    # a pause be mistaken for a retryable stale observation.
+                    return False, "superseded" if run.is_set() else "desktop_taken_over"
         else:
             result = await super()._execute_frame_action(parsed, target, frames, frame_seq)
-        if result[0] and hwnd and chain is self.navigation:
+        if result[0] and hwnd and chain and chain is self.navigation:
             try:
                 chain.begin(desktop, hwnd)
             except OSError:

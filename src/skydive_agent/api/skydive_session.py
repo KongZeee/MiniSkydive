@@ -344,6 +344,20 @@ class _SkydiveWireExecutor:
     async def execute(self, cmd: ActionCommand, frame: ScreenFrame | None) -> ActionResult:
         t0 = time.perf_counter()
         verb = cmd.verb.lower()
+        owned = (
+            "quick_launch_ack_v1" in getattr(self._session, "client_capabilities", ())
+            and self._session.runtime.quick_flow
+            and self._session.mode == "drive"
+            and self._session._resolved_target() == "windows"
+        )
+        owner_id = getattr(self._session, "_active_task_id", None) if owned else None
+        if owned and self._session.latest_app_frame is None and verb in (
+            "move", "click", "double_click", "right_click", "drag", "scroll",
+            "type", "press", "hotkey", "nav", "mouse_down", "stroke", "circle", "ellipse",
+        ):
+            # A detached Windows client cannot authorize input against a stale desktop.
+            # A pending mouse_up must still be able to release the button.
+            return ActionResult(cmd, ok=False, error="no_frame_mapping")
 
         if verb == "flow":
             session = self._session
@@ -377,6 +391,10 @@ class _SkydiveWireExecutor:
                 "cmd_id": cmd_id, "line": cmd.raw, "frame_seq": self._session.latest_app_seq,
                 "mode": self._session.mode,
             }
+            if owned:
+                if not owner_id:
+                    return ActionResult(cmd, ok=False, error="superseded")
+                item["flow_task"] = owner_id
             ack = await self._session.request_cmd(cmd_id, item, timeout=4.0)
             ok = bool(ack and ack.get("ok") is True)
             return ActionResult(
@@ -408,6 +426,26 @@ class _SkydiveWireExecutor:
                 await self._session.maybe_speak_reply(text)
                 self._session.append_task_note(text)
             return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0, simulated=False)
+
+        if owned and verb in ("open_app", "open_url"):
+            # The Windows input owner must verify the launch itself. A server-side
+            # launch would look exactly like a foreign window taking foreground.
+            session = self._session
+            task_id = owner_id
+            target = str(cmd.args.get("text", "")).strip()
+            if not task_id or not target or session.runtime.cfg.agent.dry_run:
+                return ActionResult(cmd, ok=False, error="launch_unverified")
+            cid = session.next_cmd_id()
+            ack = await session.request_cmd(cid, {
+                "cmd_id": cid, "launch": [verb, target], "flow_task": task_id, "mode": "drive",
+            }, timeout=8.0)
+            # Loss of an ACK is not evidence that the app did not open. Never
+            # replay the command via the fallback executor or ask for a retry.
+            ok = bool(ack and ack.get("ok") is True and task_id == session._active_task_id)
+            error = (ack or {}).get("error")
+            if error not in ("desktop_taken_over", "superseded"):
+                error = "launch_unverified"
+            return ActionResult(cmd, ok=ok, error=None if ok else error, elapsed_ms=(time.perf_counter() - t0) * 1000)
 
         if verb == "open_app":
             app_name = str(cmd.args.get("text", "")).strip()
@@ -532,6 +570,10 @@ class _SkydiveWireExecutor:
             "frame_seq": wire_seq,
             "mode": self._session.mode,
         }
+        if owned:
+            if not owner_id or owner_id != self._session._active_task_id:
+                return ActionResult(cmd, ok=False, error="superseded")
+            item["flow_task"] = owner_id
         if target is not None:
             item["target"] = target
             if (
@@ -566,7 +608,7 @@ class _SkydiveWireExecutor:
         )
         local_fb_ms: float | None = None
 
-        if not ok and err in ("no_frame_mapping", "accessibility_not_granted") and self._session.mode != "dry-run":
+        if not owned and not ok and err in ("no_frame_mapping", "accessibility_not_granted") and self._session.mode != "dry-run":
             # App ScreenCaptureKit / Accessibility TCC not granted on ad-hoc bundle -> fall back seamlessly to local executor.
             print(f"[EXEC] App returned {err} for `{cmd.raw}`; falling back to local executor", flush=True)
             t_fb0 = time.perf_counter()
@@ -1097,6 +1139,9 @@ class SkydiveAppSession:
                 await self.set_label("Working", detail="Action")
             elif ev.type == "action.wait":
                 await self.set_label("Working", detail="Waiting" if ev.data["waiting"] else "Action")
+            elif ev.type == "quick.caption":
+                if self.runtime.quick_flow and self._active_task_id and "quick_caption_v1" in self.client_capabilities:
+                    await self.emit("quick.answer", text=ev.data["text"], partial=True, task_id=self._active_task_id)
             elif ev.type == "action.emit":
                 verb = str(ev.data.get("verb") or "").lower()
                 print(f"[FAST step={ev.data.get('step')}] {ev.data.get('raw')}", flush=True)

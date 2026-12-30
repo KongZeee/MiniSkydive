@@ -195,6 +195,7 @@ class UnifiedDualModeLLM:
         self.last_ttft_ms: float | None = None
         self._dedup_checked: bool = False
         self._dedup_enabled: bool = False
+        self._dedup_probe: asyncio.Task[None] | None = None
         self._uploaded_img_keys: set[str] = set()
         self._fallback_active: bool = False
         self._omit_temperature: bool = False
@@ -254,7 +255,7 @@ class UnifiedDualModeLLM:
         self._dedup_checked = True
         return True
 
-    async def _ensure_dedup_probe(self) -> bool:
+    async def _ensure_dedup_probe(self, *, overlap: bool = False) -> bool:
         if self._is_deepseek_official() or openai_http.endpoint(self.cfg):
             # The custom image-dedup proxy endpoint does not exist on the public API.
             self._dedup_enabled = False
@@ -262,14 +263,27 @@ class UnifiedDualModeLLM:
         if self._dedup_checked:
             return self._dedup_enabled
         self._dedup_checked = True
-        try:
-            resp = await self._client.get(f"{self._base_root()}/_dedup_health", timeout=1.5)
-            if resp.status_code == 200 and resp.json().get("image_dedup") is True:
-                self._dedup_enabled = True
-                print(f"[LLM] Image-dedup proxy detected at {self._base_root()} (1x upload per frame)", flush=True)
-        except Exception:
-            self._dedup_enabled = False
+        if self._dedup_probe is not None and not self._dedup_probe.done():
+            # A settings update invalidated the previous server's discovery.
+            self._dedup_probe.cancel()
+            await asyncio.gather(self._dedup_probe, return_exceptions=True)
+        probe = self._discover_dedup(self._base_root())
+        if overlap:
+            # The first Quick image must be sent in full either way. No cache
+            # reference is valid until the server actually acknowledges an upload.
+            self._dedup_probe = asyncio.create_task(probe)
+        else:
+            await probe
         return self._dedup_enabled
+
+    async def _discover_dedup(self, root: str) -> None:
+        try:
+            resp = await self._client.get(f"{root}/_dedup_health", timeout=1.5)
+            enabled = resp.status_code == 200 and resp.json().get("image_dedup") is True
+        except Exception:
+            enabled = False
+        if self._dedup_checked and self._base_root() == root and not self._fallback_active:
+            self._dedup_enabled = enabled
 
     def _compress_images(self, messages: list[dict[str, Any]], *, force_upload_keys: set[str] | None = None) -> tuple[list[dict[str, Any]], list[str]]:
         """Replace previously uploaded base64 screenshots with `cache://<sha256>` references."""
@@ -460,7 +474,7 @@ class UnifiedDualModeLLM:
         raise ModelResponseError("Incomplete Responses stream")
 
     async def stream_fast_action(self, messages: list[dict[str, Any]], *, quick: bool = False) -> AsyncIterator[str]:
-        await self._ensure_dedup_probe()
+        await self._ensure_dedup_probe(overlap=quick)
         self.last_usage = {}
         self.last_ttft_ms = None
         t0 = time.perf_counter()
@@ -715,6 +729,10 @@ class UnifiedDualModeLLM:
 
     async def release_remote_session(self) -> None:
         """Best-effort cleanup of this session's image-dedup bucket on the remote proxy."""
+        if self._dedup_probe is not None:
+            self._dedup_probe.cancel()
+            await asyncio.gather(self._dedup_probe, return_exceptions=True)
+            self._dedup_probe = None
         if not self._dedup_enabled or not self._uploaded_img_keys:
             return
         try:

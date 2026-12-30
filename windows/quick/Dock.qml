@@ -69,6 +69,7 @@ Window {
         return lastReceipt || t("正在执行任务…","Working…")
     }
     property string lastText: ""
+    property bool partialText: false
     property var cfg: bridge.initial()
     property bool systemLight:bridge.systemLight()
     property string hotkey:bridge.chord()
@@ -90,11 +91,27 @@ Window {
     Behavior on highlight {NumberAnimation {duration:260}}
     function t(zh,en) { return cn?zh:en }
     function openTab(index){panel.openTab(index)}
-    function note(txt) {
-        if (txt!==undefined && (""+txt).length) {
-            lastText=""+txt
+    function note(txt, partial, ttl, accent) {
+        if (!dock.visible || dock.handingOff || !txt || !String(txt).trim().length) return
+        lastText=String(txt)
+        partialText=!!partial
+        if (reply.visible && (reply.choiceToken || reply.retryId)) return
+        if (cfg.route_replies_to_captions!==false) {
+            annotations.caption(lastText,partialText,ttl,accent)
+        } else if (!partialText) {
             reply.showMessage(lastText)
         }
+    }
+    function dismissAnswer() {
+        annotations.dismissCaption()
+        if (partialText) lastText=""
+        partialText=false
+    }
+    function reviewAnswer() {
+        if (!lastText || partialText || reply.choiceToken || reply.retryId) return
+        if (reply.visible) {reply.hide();return}
+        annotations.dismissCaption()
+        reply.showMessage(lastText,"",true)
     }
     function restoreTask(txt) {entry.text=txt;entry.forceActiveFocus()}
     function attempt() {
@@ -126,17 +143,19 @@ Window {
             case "system_light":dock.systemLight=v;break
             case "live_state": dock.live=!!v.on; dock.hearing=dock.transcribing=false;dock.voiceDraft="";break
             case "draft": if(dock.live)dock.voiceDraft=String(v);break
-            case "handoff":dock.handingOff=v;break
+            case "handoff":dock.handingOff=v;if(v)dock.dismissAnswer();break
             case "withdrawn":dock.taskBusy=dock.recent.some(function(e){return e.state==="active"});break
-            case "settings":dock.cfg=v; if(!dock.cfg.virtual_cursor)marks.hideCursor();break
+            case "settings":dock.cfg=v; if(!dock.cfg.virtual_cursor)marks.hideCursor()
+                if(v.route_replies_to_captions===false)dock.dismissAnswer()
+                break
             case "history":dock.recent=v;break
             case "queued":dock.queued=Number(v);break
             case "session_started":dock.online=true;break
-            case "reset_model":dock.online=false;dock.taskBusy=false;dock.phase="";reply.hide();break
-            case "started":dock.lastReceipt="";dock.taskBusy=true;dock.phase="";reply.hide();break
+            case "reset_model":dock.online=false;dock.taskBusy=false;dock.phase="";dock.dismissAnswer();dock.lastText="";reply.hide();break
+            case "started":dock.lastReceipt="";dock.taskBusy=true;dock.phase="";dock.dismissAnswer();reply.hide();break
             case "receipt":dock.lastReceipt=v;break
             case "manual_pause":dock.manualPause=v;break
-            case "pending":dock.pending=v;if(v)reply.hide();break
+            case "pending":dock.pending=v;if(v){reply.hide();dock.dismissAnswer()}break
             case "opening":dock.opening=v;break
             case "restore":if(v && !entry.text.length)entry.text=v;break
             case "task":
@@ -146,10 +165,10 @@ Window {
                 dock.manualPause=dock.canPause && v.paused===true
                 if (!v.verified || !v.verified.length) dock.lastReceipt=""
                 if (!dock.taskBusy) dock.phase=""
-                if (dock.taskBusy) reply.hide()
+                if (dock.taskBusy && reply.visible && !reply.choiceToken && !reply.retryId) reply.hide()
                 if (dock.visible && v.artifact && v.verified && !dock.taskBusy)
                     dock.note(v.verified[v.verified.length-1])
-                if (dock.visible && v.failureText) reply.showFailure(v)
+                if (dock.visible && v.failureText) {dock.dismissAnswer();reply.showFailure(v)}
                 if (dock.visible && v.state==="unverified")
                     dock.note(dock.t("已执行部分操作，复核未完成。请确认当前结果。","Some actions ran. Verification was unavailable. Check the result."))
                 if (dock.visible && v.state==="completed_unverified" && !reply.visible)
@@ -162,13 +181,15 @@ Window {
                     dock.note(v.stopReason || dock.t("无法确认操作目标，已停止。","Could not verify the target. Stopped."))
                 break
             case "panel":dock.openTab(v);break
-            case "choices":if(dock.visible)reply.showChoices(v);break
+            case "choices":if(dock.visible){dock.dismissAnswer();reply.showChoices(v)}break
             case "dismiss_choices":if(reply.choiceToken)reply.hide();break
             case "ink":
-                if(v.shape==="caption")dock.note(v.params.text)
-                else if(v.shape==="clear"){marks.clearAll();annotations.clearAll();reply.hide()}
+                if(v.shape==="caption")dock.note(v.params.text,false,v.ttl_ms,v.color)
+                else if(v.shape==="clear"){marks.clearAll();annotations.clearAll();if(!reply.choiceToken&&!reply.retryId)reply.hide()}
                 else annotations.ink(v)
                 break
+            case "answer_delta":dock.note(v,true);break
+            case "clear_overlay":marks.clearAll();annotations.clearAll();break
             case "say":case "uipi_warn":dock.note(v);break
             case "status":
                 var label=String(v[0]).toLowerCase()
@@ -188,12 +209,12 @@ Window {
                     if(dock.visible)dock.note(dock.t("连接已断开，请检查本地服务后重试。","Disconnected. Check the local service and retry."))
                 }
                 break
-            case "cursor":if(dock.cfg.virtual_cursor)marks.moveAt(v[0],v[1],v[2]);break
+            case "cursor":annotations.aim(v[0],v[1]);if(dock.cfg.virtual_cursor)marks.moveAt(v[0],v[1],v[2]);break
             case "ripple":if(dock.cfg.virtual_cursor)marks.pulse(v[0],v[1]);break
             case "stop":
                 dock.opening=dock.pending=dock.taskBusy=dock.hearing=dock.transcribing=dock.handingOff=false
-                dock.voiceDraft=dock.phase="";marks.clearAll();annotations.clearAll();reply.hide();break
-            case "clear":marks.clearAll();annotations.clearAll();reply.hide();break
+                dock.voiceDraft=dock.phase="";dock.dismissAnswer();marks.clearAll();annotations.clearAll();reply.hide();break
+            case "clear":dock.dismissAnswer();marks.clearAll();annotations.clearAll();if(!reply.choiceToken&&!reply.retryId)reply.hide();break
             }
         }
     }
@@ -409,6 +430,12 @@ Window {
             onClicked:dock.busy?bridge.action("stop"):dock.attempt()
         }
         Rectangle {Layout.preferredHeight:23;Layout.preferredWidth:1;Layout.leftMargin:5;Layout.rightMargin:6;color:dock.light?"#30081530":"#42b2caef"}
+        Tool {
+            objectName:"reviewAnswer";glyph:"transcript";ink:dock.fg
+            visible:dock.lastText.length>0 && !dock.partialText && !dock.busy && !reply.choiceToken && !reply.retryId
+            tip:dock.t("查看或复制上次回复","Review or copy last answer")
+            onClicked:dock.reviewAnswer()
+        }
         Tool {glyph:"clear";tip:dock.t("清除标注","Clear annotations");ink:dock.sub; onClicked:bridge.action("clear")
             layer.enabled:dock.clearMaterial; layer.effect:InkShadow {}}
         Tool {glyph:"history";originalIcon:dock.glass?"list":"";tip:dock.t("任务记录","History");ink:dock.sub; onClicked:dock.openTab(4)}
@@ -440,11 +467,14 @@ Window {
             choiceToken=data.token
             choices=data.names
         }
-        onVisibleChanged:if(!visible && choiceToken) {
-            var token=choiceToken
-            choiceToken=""
-            choices=[]
-            bridge.dismiss(token)
+        onVisibleChanged:if(!visible) {
+            retryId=""
+            if(choiceToken){
+                var token=choiceToken
+                choiceToken=""
+                choices=[]
+                bridge.dismiss(token)
+            }
         }
         function showFailure(row) {
             showMessage(row.failureText,row.retryable ? row.id : "",true)

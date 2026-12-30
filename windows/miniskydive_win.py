@@ -2343,11 +2343,28 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                             if getattr(self, "control_hold", False) or (getattr(self, "voice_hold", False) and "flow" not in item):
                                 results.append({"cmd_id": cid, "ok": False, "error": "superseded"})
                                 continue
+                            if "launch" in item:
+                                # Only Quick can opt into task-bound launches. Never parse a
+                                # launch as an ordinary wire command, even on a mixed payload.
+                                ok, err = False, "unsupported_command"
+                                t_exec0 = time.perf_counter()
+                                if hasattr(self, "execute_launch"):
+                                    ok, err = await self.execute_launch(item)
+                                results.append({
+                                    "cmd_id": cid, "ok": ok, "error": err, "at": time.time(),
+                                    "exec_ms": round((time.perf_counter() - t_exec0) * 1000.0, 1),
+                                })
+                                continue
                             if "flow" in item:
                                 receipt = {"status": "waiting"}
                                 if hasattr(self, "execute_flow"):
                                     receipt = await self.execute_flow(item, frames)
                                 results.append({"cmd_id": cid, "ok": receipt.get("status") == "verified", "receipt": receipt})
+                                continue
+                            if "flow_task" in item and (
+                                not hasattr(self, "owns_command") or not self.owns_command(item)
+                            ):
+                                results.append({"cmd_id": cid, "ok": False, "error": "superseded"})
                                 continue
                             line = str(item.get("line", ""))
                             # Wire lines from SkydiveAppSession are translated into frame pixels

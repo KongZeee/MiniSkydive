@@ -95,12 +95,17 @@ def intention_only(goal, results):
     )
 
 
-def independent(goal, prior_requests=()):
-    """Trim only standalone actions. Ellipsis, standing rules and follow-ups need the session."""
+def independent_context(goal, prior_requests=()):
+    """Never discard standing rules or references to an earlier turn."""
     return bool(
-        suitable(goal) and _DIRECT.search(goal) and not _FOLLOW_UP.search(goal.strip())
+        not _FOLLOW_UP.search(goal.strip())
         and not any(_PRIOR_RULE.search(request) for request in prior_requests)
     )
+
+
+def independent(goal, prior_requests=()):
+    """Trim only standalone actions. Ellipsis, standing rules and follow-ups need the session."""
+    return bool(suitable(goal) and _DIRECT.search(goal) and independent_context(goal, prior_requests))
 
 
 def compact_messages(text, frame, steps):

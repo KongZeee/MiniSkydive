@@ -9,8 +9,13 @@ Window {
     title:"MiniSkydive · Overlay"
     property real ratio:Math.max(1,Screen.devicePixelRatio)
     property var strokes:[]
-    visible: strokes.length>0
-    function clearAll(){strokes=[]}
+    visible: strokes.length>0 || captions.showing
+    readonly property bool hasCaption: captions.showing
+    function clearAll(){strokes=[];captions.dismiss()}
+    function dismissCaption(){captions.dismiss()}
+    function caption(text,partial,ttl,accent){captions.present(text,partial,ttl,accent)}
+    function aim(x,y){captions.point(x,y)}
+    LiveCaption {id:captions;ui:surface.ui;viewport:surface}
     function ink(v){
         let p=v.params||{}
         let c={shape:v.shape,color:v.color,w:Math.max(1,(p.width || (v.shape==="marker"?22:4))/ratio),
