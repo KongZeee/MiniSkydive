@@ -18,6 +18,7 @@ import model_catalog
 import model_profiles
 
 from skydive_agent.actions.windows_executor import list_windows_displays
+from skydive_agent.agent.live_vision import local_venus
 from skydive_agent.agent.quick_plan import navigation
 from skydive_agent.config import load_config
 
@@ -25,6 +26,14 @@ log = logging.getLogger("quick")
 ROOT = Path(ms.__file__).resolve().parents[1]
 PROFILE = ROOT / "config.toml"
 SETTINGS_LOCK = threading.RLock()
+
+
+def local_speech_enabled(config):
+    from types import SimpleNamespace
+
+    return (config.get("llada_fast") is True and config.get("llada_vision") is True
+            and config.get("device_target") == "windows"
+            and local_venus(SimpleNamespace(base_url=config.get("url"), model=config.get("model"))))
 
 
 def preferences():
@@ -43,6 +52,7 @@ def preferences():
         llada_url=llada_live.WEB_URL,
         llada_playback=True,
         llada_vision=False,
+        llada_fast=False,
         tts_enabled=cfg.tts.enabled,
         tts_mode=cfg.tts.mode,
         tts_voice=cfg.tts.voice,
@@ -68,6 +78,7 @@ def preferences():
     c["llada_enabled"] = c["llada_enabled"] is True
     c["llada_playback"] = c["llada_playback"] is True
     c["llada_vision"] = c["llada_vision"] is True
+    c["llada_fast"] = c["llada_fast"] is True
     c["modelProfiles"] = model_profiles.options(s, cfg.llm)
     c["reasoning_effort"] = c["modelProfiles"][0]["reasoning_effort"]
     c["hasKey"] = c["modelProfiles"][0]["hasKey"]
@@ -114,7 +125,7 @@ def save_options(fields):
     p = preferences()
     allowed = (set(p) - {"zh", "displays", "hasKey", "hasAsrKey", "modelProfiles"}) | {"token", "asr_api_key"}
     record = {k: v.strip() if isinstance(v, str) else v for k, v in fields.items() if k in allowed}
-    for flag in ("stop_on_takeover", "llada_enabled", "llada_playback", "llada_vision"):
+    for flag in ("stop_on_takeover", "llada_enabled", "llada_playback", "llada_vision", "llada_fast"):
         if flag in record and type(record[flag]) is not bool:
             raise ValueError(flag)
     if record.get("llada_enabled", p.get("llada_enabled")) or record.get("llada_url"):
@@ -200,6 +211,7 @@ class Client(ms.MiniSkydiveWindowsClient):
     flow = None
     llada_active = False
     llada_vision = False
+    llada_fast = False
     speech_gate = None
     stop_on_takeover = True
     allow_flow = False
@@ -244,6 +256,7 @@ class Client(ms.MiniSkydiveWindowsClient):
         self.display_target = self.executor.display_target = p["display_target"]
         self.tts_enabled = p["tts_enabled"]
         self.llada_vision = p.get("llada_vision") is True
+        self.llada_fast = local_speech_enabled(p)
         self.virtual_cursor_enabled = p["virtual_cursor"]
         self.stop_on_takeover = p.get("stop_on_takeover") is not False
         self.allow_navigation = p.get("guarded_navigation", True) is True and p["device_target"] == "windows"
@@ -348,6 +361,7 @@ class Client(ms.MiniSkydiveWindowsClient):
             run.vision.invalidate()
         return self._post_net("json", {"type": "quick.speech", "data": {
             "active": active, "connected": self.llada_active, "observe": self.llada_vision,
+            "fast": self.llada_fast, "turn": self.speech_gate.turn if self.speech_gate else 0,
         }})
 
     def _input_cancelled(self):

@@ -71,6 +71,7 @@ class Bridge(QObject):
         self.llada_call = None
         self.speech_gate = llada_live.SpeechGate()
         self.llada_owner = False
+        self.local_turn = None
         self.llada_seq = -1
         self.probing_live = False
         self.live_escape = QTimer(self)
@@ -179,11 +180,13 @@ class Bridge(QObject):
             return
         warm = (self.config.get("dialect") in ("deepseek", "qwen4")
                 and self.config.get("model") not in (None, "", "your-vision-model"))
+        fast = transport.local_speech_enabled(self.config)
         if warm and not self.client:
             self.client = transport.Client(self.incoming)
         if self.client:
             self.client.tts_player.stop()
             self.client.llada_active = True
+            self.client.llada_fast = fast
             self.client.speech_gate = self.speech_gate
             if self.session:
                 self.client.live_control(False)
@@ -191,7 +194,7 @@ class Bridge(QObject):
                 self.client.start()
         self.llada_seq = -1
         self.llada_call = llada_live.LiveCall(self.config["llada_url"], self.config["llada_playback"], self.incoming,
-                                              self.speech_gate)
+                                              self.speech_gate, fast=fast)
         self.changed.emit("llada_state", "connecting")
         if sys.platform == "win32":
             self.live_escape.start()
@@ -207,6 +210,7 @@ class Bridge(QObject):
         call, self.llada_call = self.llada_call, None
         if call:
             self.llada_owner = False
+            self.local_turn = None
             call.cancel()
             if self.speech_gate.blocked and not stopping and not self.closed:
                 self.interrupt()
@@ -235,10 +239,16 @@ class Bridge(QObject):
             self.llada_seq = -1
             self.changed.emit("llada_state", value)
         elif kind == "onset":
+            self.local_turn = None
             if self.client and self.session:
                 self.client.live_control(True)
             self.changed.emit("speech_hold", True)
             self.changed.emit("llada_silence", True)
+        elif kind == "preview":
+            if self.client and self.session and self.client.llada_fast and self.speech_gate.blocked:
+                self.client._post_net("json", {"type": "quick.preview", "data": {"turn": turn, "text": value}})
+        elif kind == "settled":
+            self.local_turn = (turn, value)
         elif kind == "conversation":
             self.release_speech(turn)
         elif kind in ("unclear", "halt"):
@@ -378,6 +388,7 @@ class Bridge(QObject):
                 text = phrase
         typed = not delegated and self.llada_call is not None
         if typed:
+            self.local_turn = None
             self.llada_call.cut()
         self.llada_owner = delegated
         if (
@@ -696,7 +707,11 @@ class Bridge(QObject):
         else:
             self.client.tts_player.stop()
             started = self.request_started or time.monotonic()
-            if self.client._post_net("json", {"type": "input.text.append", "data": {"text": text}}):
+            data = {"text": text}
+            if self.llada_call and self.local_turn == (self.speech_gate.turn, text):
+                data["live_turn"] = self.speech_gate.turn
+                self.local_turn = None
+            if self.client._post_net("json", {"type": "input.text.append", "data": data}):
                 self.request_started = started
                 self.consume_retry()
                 self.changed.emit("started", text)
@@ -1011,7 +1026,7 @@ class Bridge(QObject):
         try:
             if (self.llada_call or self.live or self.pending and self.pending[0] == "mic") and any(
                 k in record and record[k] != self.config.get(k)
-                for k in ("llada_enabled", "llada_url", "llada_playback", "llada_vision", "device_target")
+                for k in ("llada_enabled", "llada_url", "llada_playback", "llada_vision", "llada_fast", "device_target")
             ):
                 return "busy"
             current = self.config["modelProfiles"][0]["id"]

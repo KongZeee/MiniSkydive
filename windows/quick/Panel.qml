@@ -153,6 +153,7 @@ Window {
         liveUrl.text=v.llada_url||"ws://127.0.0.1:18884/api/conversation"
         liveAudio.checked=v.llada_playback!==false
         liveVision.checked=v.llada_vision===true
+        liveFast.checked=v.llada_fast===true
         probeText=""
         asrProfile.selected=index(profiles,v.asr_profile)
         speechUrl.text=v.asr_endpoint||""; speechModel.text=v.asr_model||""
@@ -183,6 +184,7 @@ Window {
             token:credential.text, asr_api_key:asrKey.text,
             asr_mode:asrMode.selected===2?ui.cfg.asr_mode:asrMode.selected?"http":"local",
             llada_enabled:asrMode.selected===2, llada_playback:liveAudio.checked, llada_vision:liveVision.checked,
+            llada_fast:liveFast.checked && liveVision.checked,
             asr_profile:profiles[asrProfile.selected], asr_endpoint:speechUrl.text, asr_model:speechModel.text,
             tts_enabled:tts.checked,tts_mode:ttsMode.selected?"http":"native",
             tts_voice:voice.text,tts_endpoint:ttsUrl.text,tts_model:ttsModel.text,
@@ -679,7 +681,10 @@ Window {
                     }
                     Toggle {id:liveVision;objectName:"liveVision";visible:liveUrl.visible
                         text:panel.t("开口时预处理画面 · 仅本机 Agent-Venus","Start vision on speech · local Agent-Venus only")}
-                    Foot {visible:liveUrl.visible && liveVision.checked;text:panel.t("空闲时开口会向本机 Agent-Venus 发送一帧画面，包括普通聊天。执行前重新核对。","While idle, sends one frame to local Agent-Venus when you speak, even during chat. Actions use a fresh frame.")}
+                    Toggle {id:liveFast;objectName:"liveFast";visible:liveUrl.visible && liveVision.checked
+                        text:panel.t("语音快速操作 · 本地识别句尾","Fast voice actions · Local endpoint detection")}
+                    Foot {visible:liveFast.visible && liveFast.checked;text:panel.t("本地识别明确的选择或查看指令，可在 Live 回复前执行。短暂停顿可能被当成句尾。","Clear selections can run before Live replies. A pause may end the request.")}
+                    Foot {visible:liveUrl.visible && liveVision.checked;text:panel.t("开口时可能向本机 Agent-Venus 发送当前画面，包括普通聊天。快速模式还会预判比较条件，执行前重新核对。","Speech can send a screen to local Agent-Venus, even in chat. Fast mode can preview comparisons. Actions use a fresh frame.")}
                     Foot {visible:liveUrl.visible;text:panel.t("只连接可信服务。开口会暂停待执行的动作，普通对话结束后继续。按 Esc 停止任务并关闭 Live。","Use a trusted service. Speech pauses pending actions. Chat resumes them. Esc stops the task and Live.")}
                     Head {visible:!asrMode.selected;text:panel.t("本地语音模型","On-device model")}
                     Rail {id:asrProfile;visible:!asrMode.selected;options:["SenseVoice","Paraformer","Whisper"]}

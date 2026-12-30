@@ -49,7 +49,7 @@ from .quick_palette import COLOR_SYSTEM, find_palette
 from .quick_reply import ScreenAnswer, screen_messages, screen_question
 from .quick_plan import (
     CHOICE_SYSTEM, FIELD_SYSTEM, QUICK_SYSTEM, SELECTION_SYSTEM, QuickParser, compact_messages,
-    canvas_task, empty_content_goal, independent, independent_context, intention_only, literal_field, requested_tool,
+    canvas_task, empty_content_goal, has_prior_rule, independent, independent_context, intention_only, literal_field, requested_tool,
     selection_targets, stated_number, suitable, visual_choice,
 )
 from .reflector import PostActionReflector, relative_change
@@ -693,6 +693,7 @@ class SkyDiveRuntime:
         source: str = "text",
         wait: bool = True,
         local_opened: str = "",
+        live_preview=None,
     ) -> dict[str, Any]:
         goal = text.strip()
         if not goal:
@@ -719,7 +720,8 @@ class SkyDiveRuntime:
         self._state = "running"
         self.history.log_user_input(goal, source=source)
         await self._emit("input.accepted", source=source, text=goal)
-        self._active_task = asyncio.create_task(self._run_goal(goal, source=source, local_opened=local_opened))
+        extra = {"live_preview": live_preview} if live_preview is not None else {}
+        self._active_task = asyncio.create_task(self._run_goal(goal, source=source, local_opened=local_opened, **extra))
         if wait:
             return await self._active_task
         return {"status": "started", "goal": goal, "source": source}
@@ -1184,6 +1186,7 @@ class SkyDiveRuntime:
         change_ratio: float = 0.0,
         early_partial: bool = False,
         local_opened: str = "",
+        live_preview=None,
     ) -> dict[str, Any]:
         # Short utterances often reach final ASR without an intermediate partial.
         # Use the same clear grammar without needing a frame or model request.
@@ -1314,7 +1317,13 @@ class SkyDiveRuntime:
             and not getattr(self.llm, "_dedup_enabled", False)
             and self._pull_after_wait is not None and self._pull_after_wait()
         )
-        quick_plan = paused_desktop and suitable(goal)
+        live_selection = bool(
+            live_preview and self.duplex_control and track_wait and source == "text" and not instant_clear
+            and self._resolved_target() == "windows" and not self.cfg.agent.dry_run and self.cfg.agent.coord_space == "pixel"
+            and suitable(goal) and not _NEEDS_EARLIER_VIEWS.search(goal)
+        )
+        live_points = []
+        quick_plan = (paused_desktop or live_selection) and suitable(goal)
         flow = Receipts()
         stale_targets = 0
         foreground_refreshes = 0
@@ -1354,6 +1363,9 @@ class SkyDiveRuntime:
                     yield m["content"]
 
         standalone = (quick_task or live_candidate) and independent(goal, prior_requests())
+        if live_selection and has_prior_rule(prior_requests()):
+            live_selection = False
+        live_count = live_preview.counter(goal) if live_selection else None
         fresh_answer = screen_query and (
             not self.memory.stats()["kept_turns"] or independent_context(goal, prior_requests())
         )
@@ -2004,11 +2016,51 @@ class SkyDiveRuntime:
                         if cmd.verb == "say" and str(cmd.args.get("text", "")).strip():
                             await self._emit("assistant.reply", step=step, source="fast", text=str(cmd.args["text"]).strip())
 
+                suggested = None
+                if (live_selection and not (canvas_mode or answer_only or local_records or field)
+                        and not self.dispatch_paused() and not post_think_frames and not had_live_motion
+                        and before_input is not None and latest_attached is not None
+                        and before_input.seq == latest_attached.seq and step == len(live_points) + 1):
+                    if step == 1:
+                        suggested = live_preview.first_click(goal, before_input)
+                    elif live_count:
+                        if action_failed:
+                            final_status = "unverified"
+                            break
+                        await self._emit("action.wait", step=step, waiting=True)
+                        try:
+                            suggested = await live_count.advance(self.llm, before_input)
+                        finally:
+                            await self._emit("action.wait", step=step, waiting=False)
+                        if live_count.verified and not live_count.follow:
+                            final_status = "completed"
+                            break
+                        if not suggested or self.dispatch_paused():
+                            final_status = "unverified"
+                            break
+                        # The new readback confirms the exact previous increment.
+                        last_click = None
+                    elif not targets and not from_reflect:
+                        # The model may see a re-encoded pointer annotation. Compare the
+                        # two unmodified captures from the same display instead.
+                        suggested = await asyncio.to_thread(
+                            live_preview.next_click, goal, before_input, live_points, all_steps,
+                        )
+                if live_count and not suggested:
+                    final_status = "unverified"
+                    break
                 worker = asyncio.create_task(executor_worker())
                 try:
                     if step == 1 and instant_clear:
                         raw_chunks.append(instant_clear.raw)
                         cmd_queue.put_nowait(instant_clear)
+                    elif suggested:
+                        # Each matched selection still uses the normal parser, input checks and readback.
+                        live_points.append((*suggested, before_input))
+                        line = f"click {suggested[0]} {suggested[1]}\n"
+                        raw_chunks.append(line)
+                        for cmd in parser.feed(line):
+                            cmd_queue.put_nowait(cmd)
                     elif local_records:
                         # A fully specified end state can use the same validator and
                         # per-operation readback without a remote call or a new tool.
@@ -2092,7 +2144,7 @@ class SkyDiveRuntime:
                     final_status = "stopped"
                     break
 
-                bypass = (instant_clear and step == 1) or bool(local_records)
+                bypass = (instant_clear and step == 1) or bool(local_records) or bool(suggested)
                 fast_usage = {} if bypass else dict(self.llm.last_usage)
                 ttft_ms = 0.0 if bypass else self.llm.last_ttft_ms
                 self.memory.record_usage(fast_usage)
@@ -2133,6 +2185,11 @@ class SkyDiveRuntime:
                 if blocked_repeat:
                     raw_action_text = "# unchanged target, duplicate input withheld"
                 self.history.log_actions(step, raw_action_text, step_results, ttft_ms=ttft_ms)
+                if suggested and (len(step_results) != 1 or not step_results[0].ok or step_results[0].error):
+                    # The verifier cannot turn a rejected input into a successful selection.
+                    all_steps.append({"step": step, "actions": [r.to_dict() for r in step_results], "reflection": None})
+                    final_status = "unverified"
+                    break
                 if nav_outcome == "foreground_changed" or (
                     nav_outcome == "visual_target_changed" and stale_targets < 2 and not step_results
                 ):
@@ -2482,13 +2539,17 @@ class SkyDiveRuntime:
                             break
                         pending_fast_frame = latest_attached
                         continue
+                final_selection = bool(suggested and (
+                    live_count.verified if live_count else live_preview.last_selection(goal, len(live_points))
+                ))
                 fast_stopped = (
                     (not step_results)
+                    or final_selection
                     or read_back
                     or fast_emitted_done
                     or fast_escalated
                     or (not had_gui_action)
-                    or repeated_same_action
+                    or (repeated_same_action and not live_count)
                     or (burst_steps >= max(1, self.cfg.agent.fast_burst_max_steps))
                     or (step >= self.cfg.agent.max_steps_per_task)
                 )
@@ -2708,9 +2769,15 @@ class SkyDiveRuntime:
                             memory=self.memory,
                             post_action_frame=post_frame,
                             history_path=history_label,
-                            loop_note=loop_note,
+                            loop_note=(
+                                f"Compare the initial screen, the intermediate selections and the final result. "
+                                f"Counter readings progressed from {live_count.initial} to "
+                                f"{live_count.initial + live_count.delta}. Verify the requested final view. "
+                                "Do not repeat the adjustment or request tools."
+                                if final_selection and live_count and live_count.verified else loop_note
+                            ),
                             frame_warning=post_action_stale_note,
-                            recent_visual_turns=recent_visual_turns,
+                            recent_visual_turns=step + 1 if final_selection else recent_visual_turns,
                             history_bounds=None if read_back or session_index else self.history.time_bounds(),
                             session_index=session_index,
                             **({
@@ -2754,7 +2821,7 @@ class SkyDiveRuntime:
                     # AND controlled local bash execution (`run_bash ...`), strictly Append-Only for 100% KV hit.
                     tool_rounds = 0
                     max_tool_rounds = max(1, int(self.cfg.agent.slow_max_tool_rounds))
-                    while decision.should_continue and tool_rounds < max_tool_rounds:
+                    while not final_selection and decision.should_continue and tool_rounds < max_tool_rounds:
                         recall_req = parse_recall_directive(decision.next_action_plan)
                         bash_cmd = (
                             parse_bash_directive(decision.next_action_plan)
@@ -2907,6 +2974,9 @@ class SkyDiveRuntime:
                             await self._emit("action.result", step=step, **say_res.to_dict())
                             self.history.log_actions(step, say_cmd.raw, [say_res])
                     final_status = "completed"
+                    break
+                if live_count or final_selection:
+                    final_status = "unverified"
                     break
                 if not decision.should_continue:
                     final_status = "unverified" if read_back else "paused"

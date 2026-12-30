@@ -2196,6 +2196,15 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                             revision = payload["data"]["control_revision"]
                             if revision != self.control_revision:
                                 continue
+                            if "live_turn" in payload["data"] and hasattr(self, "speech_blocked"):
+                                # Keep control messages moving while a final word, a breath
+                                # or an immediate correction arrives. Capture *after* this gap.
+                                await asyncio.sleep(.18)
+                                while (revision == self.control_revision and self.speech_blocked()
+                                       and not self.stop_flag.is_set()):
+                                    await asyncio.sleep(.012)
+                                if revision != self.control_revision or self.control_hold or self.stop_flag.is_set():
+                                    continue
                             await _upload_fresh_baseline()
                             if revision == self.control_revision and not self.control_hold:
                                 await ws.send(json.dumps(payload))

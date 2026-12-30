@@ -95,11 +95,15 @@ def intention_only(goal, results):
     )
 
 
+def has_prior_rule(prior_requests):
+    return any(_PRIOR_RULE.search(request) for request in prior_requests)
+
+
 def independent_context(goal, prior_requests=()):
     """Never discard standing rules or references to an earlier turn."""
     return bool(
         not _FOLLOW_UP.search(goal.strip())
-        and not any(_PRIOR_RULE.search(request) for request in prior_requests)
+        and not has_prior_rule(prior_requests)
     )
 
 

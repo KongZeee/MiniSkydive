@@ -146,7 +146,7 @@ def delegation(event):
     return goal if len(goal) <= 8192 else ""
 
 
-async def microphone(on_edge=None):
+async def microphone(on_edge=None, listener=None):
     """PortAudio callback only enqueues PCM. Never block capture on network or UI work."""
     import numpy as np
     import sounddevice as sd
@@ -165,6 +165,8 @@ async def microphone(on_edge=None):
             edge = detector.feed(np.frombuffer(data, dtype="<f4"))
             if edge:
                 on_edge(edge)
+        if listener is not None:
+            listener.feed(data, rate)
         pending.extend(data)
         if len(pending) == rate * 2 // 5 * 4:
             frames.put_nowait(bytes(pending))
@@ -236,7 +238,7 @@ class Speaker:
 class Conversation:
     """Only complete, ordered decisions can request input. Speech is a separate stream."""
 
-    def __init__(self, emit, *, audible=True, speaker=None):
+    def __init__(self, emit, *, audible=True, speaker=None, fast=False):
         self.emit = emit
         self.speaker = speaker or Speaker()
         self.audible = audible
@@ -251,11 +253,16 @@ class Conversation:
         self.revision = 0
         self.decision_is_fresh = False
         self.socket = None
+        self.fast = fast
+        self.listener = None
 
     def voice(self, edge):
         if edge == "on":
-            if not self.pending_speech or self.decision_is_fresh:
+            continuing = self.pending_speech and not self.decision_is_fresh
+            if not continuing:
                 self.emit("onset", None)
+            if self.listener:
+                self.listener.start(continuing)
             self.speaking = self.pending_speech = True
             self.ignore = False
             self.first_seq = self.sent
@@ -263,6 +270,23 @@ class Conversation:
         else:
             self.speaking = False
             self.last_seq = max(self.first_seq, self.sent - 1)
+            if self.listener:
+                self.listener.finish()
+
+    def accept_local(self, goal):
+        """A final local decision consumes this turn, including any late server delegation."""
+        if not self.pending_speech or self.speaking or self.ignore:
+            return
+        self.ignore = True
+        self.pending_speech = False
+        self.mute()
+        if self.listener:
+            self.listener.reset()
+        if goal:
+            self.emit("settled", goal)
+            self.emit("goal", (max(self.sent - 1, self.first_seq), goal))
+        else:
+            self.emit("halt", None)
 
     def mute(self):
         self.caption = ""
@@ -272,6 +296,8 @@ class Conversation:
 
     def cut(self):
         """Keep the socket and caches, but accept no more replies until the next fresh utterance."""
+        if self.listener:
+            self.listener.reset()
         self.mute()
         self.ignore = True
         self.pending_speech = False
@@ -420,10 +446,24 @@ class Conversation:
             self.speaker.close()
 
     async def run(self, url, source=microphone):
+        if self.fast and source is microphone:
+            if __package__:
+                from .live_listener import Listener
+            else:
+                from live_listener import Listener
+
+            self.listener = Listener(self)
+        try:
+            await self._connected(url, source)
+        finally:
+            if self.listener:
+                await self.listener.close()
+
+    async def _connected(self, url, source):
         async with connection(url) as (ws, web):
             self.socket = ws if web else None
             self.emit("ready", "web" if web else "thinker")
-            capture = microphone(self.voice) if source is microphone else source()
+            capture = microphone(self.voice, self.listener) if source is microphone else source()
             jobs = [asyncio.create_task(coro) for coro in
                     (self.send(ws, capture), self.receive(ws, web), self.play(ws))]
             try:
@@ -440,11 +480,12 @@ class Conversation:
 class LiveCall:
     """One microphone owner. Late Qt events cannot escape the call that generated them."""
 
-    def __init__(self, url, audible, signal, gate=None):
+    def __init__(self, url, audible, signal, gate=None, *, fast=False):
         self.url, self.audible, self.signal = url, audible, signal
         self.closed = threading.Event()
         self.generation = 0
         self.gate = gate
+        self.fast = fast
         self.stream = None
         self.cutting = False
         self.loop = self.job = None
@@ -510,7 +551,7 @@ class LiveCall:
             async def run(token=generation, emit=notify):
                 with self._lock:
                     self.loop, self.job = asyncio.get_running_loop(), asyncio.current_task()
-                    self.stream = Conversation(emit, audible=self.audible)
+                    self.stream = Conversation(emit, audible=self.audible, fast=self.fast)
                 if not self.closed.is_set() and self.generation == token:
                     await self.stream.run(self.url)
 
