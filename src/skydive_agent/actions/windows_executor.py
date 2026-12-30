@@ -1129,6 +1129,7 @@ class WindowsExecutor:
         self.coord_space = coord_space
         self.display_target = display_target
         self.input_cancelled: Callable[[], bool] | None = None
+        self.input_commits = 0
 
     def _check_input(self, cancelled: threading.Event | None = None) -> None:
         if (cancelled is not None and cancelled.is_set()) or (self.input_cancelled and self.input_cancelled()):
@@ -1141,6 +1142,10 @@ class WindowsExecutor:
         sent = ctypes.windll.user32.SendInput(len(items), arr, ctypes.sizeof(_INPUT))  # type: ignore[attr-defined]
         if sent == 0:
             raise RuntimeError("Win32 SendInput returned 0 (target window may be running elevated as Administrator)")
+        # Count submitted batches, never their contents. The initial cursor
+        # move before a click does not mean the click itself was dispatched.
+        if items[0].type != INPUT_MOUSE or not (items[0].u.mi.dwFlags & MOUSEEVENTF_MOVE):
+            self.input_commits += 1
 
     def _mouse_input(self, flags: int, dx: int = 0, dy: int = 0, data: int = 0) -> _INPUT:
         inp = _INPUT()

@@ -400,6 +400,7 @@ class Bridge(QObject):
         self.process("task", dict(rowkey=key, state="active", title=text))
         self.changed.emit("status", ["Working", "LocalWeb" if route else "Local"])
         zh = self.config["zh"]
+        stop_on_takeover = self.config.get("stop_on_takeover") is not False
 
         def progress(phase):
             if not cancel.is_set():
@@ -410,9 +411,12 @@ class Bridge(QObject):
             recent = None
             try:
                 if isinstance(selections, local_start.Opening):
+                    selections.stop_on_takeover = stop_on_takeover
                     result, output = selections.select(dock, cancel, progress, zh)
                 elif selections:
-                    result, output = guarded_ui.run(selections, dock, cancel, progress, zh)
+                    result, output = guarded_ui.run(
+                        selections, dock, cancel, progress, zh, stop_on_takeover=stop_on_takeover,
+                    )
                 elif route:
                     result, output = local_web.run(route, cancel, progress, zh)
                 elif other:
@@ -502,6 +506,8 @@ class Bridge(QObject):
                 and self.request_started is None
             ):
                 opening = local_start.parse(text, websites=self.config.get("local_web_commands") is True)
+                if opening:
+                    opening.stop_on_takeover = self.config.get("stop_on_takeover") is not False
                 if opening and opening.labels:
                     return self.open_local(text, selections=opening)
         if not self.config.get("model") or self.config["model"] == "your-vision-model":

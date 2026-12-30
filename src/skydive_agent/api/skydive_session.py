@@ -537,8 +537,10 @@ class _SkydiveWireExecutor:
 
         use_frame = self._session.latest_app_frame or frame
         wire_seq = self._session.latest_app_seq
-        if self._session.runtime.quick_flow and frame and verb in ("click", "double_click", "right_click"):
-            observed = self._session._published_for(frame)
+        if self._session.runtime.quick_flow and frame and verb in (
+            "click", "double_click", "right_click", "type", "hotkey", "press", "move", "scroll", "drag", "mouse_down",
+        ):
+            observed = frame if frame is self._session.latest_app_frame else self._session._published_for(frame)
             if not observed:
                 return ActionResult(cmd, ok=False, error="visual_target_changed")
             use_frame, wire_seq = observed, observed.seq

@@ -141,10 +141,10 @@ def _count_visible(win, label, guard):
 class _Activity:
     """Classify changes to LastInputInfo without recording keyboard input."""
 
-    def __init__(self, desktop):
+    def __init__(self, desktop, *, enabled=True):
         self.desktop = desktop
         self.lock = threading.Lock()
-        self.available = hasattr(desktop, "motion_at")
+        self.available = enabled and hasattr(desktop, "motion_at")
         self.sending = False
         self.intervened = False
 
@@ -231,7 +231,8 @@ class Run:
         self.target = owner.display_target
         self.anchor = self.desktop.state()
         self.prior = getattr(owner, "prior_window", None)
-        self.activity = _Activity(self.desktop)
+        self.stop_on_takeover = getattr(owner, "stop_on_takeover", True) is not False
+        self.activity = _Activity(self.desktop, enabled=self.stop_on_takeover)
         self.activity.reset(self.anchor, submitting=self._on_dock(self.anchor))
         self.stop_reason = ""
         self.launch = None
@@ -240,6 +241,7 @@ class Run:
         self.launch_frame = None
         self.launch_ids = set()
         self.revoked = False
+        self.dispatch_changed = False
         self.vision = Observer(capture, self.stop, enabled=lambda: not self.is_set())
         self.writes = set()
         self.sent = False
@@ -288,12 +290,14 @@ class Run:
     def injecting(self, destination=None, *, launcher_point=None):
         with self.activity.lock:
             self.activity.sending = True
+            self.dispatch_changed = False
 
         def invalid():
             if self._input_invalid(destination):
                 return True
             if launcher_point and self.desktop.identity(self.desktop.point(*launcher_point)) != destination:
-                self.revoked = True
+                self.dispatch_changed = True
+                self.revoked = self.stop_on_takeover
                 self._reject("window")
                 return True
             return False
@@ -306,7 +310,7 @@ class Run:
                 self.activity.sending = False
 
     def _input_invalid(self, destination, state=None):
-        if self.is_set() or self.revoked or not self.anchor or self.activity.intervened:
+        if self.is_set() or self.revoked or self.dispatch_changed or not self.anchor or self.activity.intervened:
             return True
         finished = state is not None
         state = state or self.desktop.state()
@@ -320,13 +324,21 @@ class Run:
             and self.desktop.owned_by(state[:2], destination) is True
         ):
             return False
-        self.revoked = True
+        self.dispatch_changed = True
+        self.revoked = self.stop_on_takeover
         self._reject("window" if state else "focus")
         return True
 
     def after_external_input(self, destination=None):
         self.vision.invalidate()
         state = self.desktop.state()
+        if not self.stop_on_takeover:
+            # A successful click or Alt+Tab can return during a gap with no
+            # foreground HWND. The next action must bind to its own picture.
+            if self.is_set() or self.revoked:
+                return False
+            self._follow(state)
+            return True
         if not state:
             self.revoked = True
             return self._reject("focus")
@@ -339,6 +351,47 @@ class Run:
         if not self._on_dock(state):
             self.prior = None
         return True
+
+    def _follow(self, state):
+        self.anchor = state
+        if not self._on_dock(state):
+            self.prior = None
+        self.stop_reason = ""
+
+    def prepare_frame(self, frames, seq, *, named=False):
+        """Rebind only between actions, and only to the window in this exact frame."""
+        if self.stop_on_takeover:
+            return True
+        if self.is_set() or self.revoked or self.before_launch_frame(seq):
+            return False
+        state = self.desktop.state()
+        pictured = frames.foreground_for(seq)
+        # A local burst can hand focus back from the dock on its first
+        # lookup. Subsequent named lookups query the same verified window.
+        if (
+            named and state and self._on_dock(pictured) and self.anchor
+            and state[:2] == self.anchor[:2] == self.prior and self.prior == self.owner.prior_window
+        ):
+            return True
+        if not state or state[:2] != pictured:
+            self.vision.invalidate()
+            return False
+        if state[1] == os.getpid() and not self._on_dock(state):
+            return False
+        if not self.anchor or state[:2] != self.anchor[:2]:
+            self.vision.invalidate()
+            self._follow(state)
+        return True
+
+    async def follow_shell(self, origin, destination):
+        """Give Explorer a chance to activate a window before requesting the next picture."""
+        deadline = time.monotonic() + 0.8
+        while not self.is_set() and time.monotonic() < deadline:
+            state = self.desktop.state()
+            if state and state[:2] not in (origin, destination) and state[1] != os.getpid():
+                self._follow(state)
+                break
+            await asyncio.sleep(0.02)
 
     def launcher_target(self, destination):
         if not destination or self.launch_frame is not None or self.launch or self.launch_ids:
@@ -399,6 +452,8 @@ class Run:
         return False
 
     def _note_launch_window(self, state):
+        if not self.stop_on_takeover:
+            return
         # Limit the foreground transition itself, not the next model's latency.
         if state and self.launch_source and self.launch_window and state[:2] != self.launch_window:
             # Never follow a second, unrelated switch, even if the app regains focus.
@@ -415,7 +470,7 @@ class Run:
             self._note_launch_window(state)
         if self.revoked or (self.launch_source and self.launch_window is None):
             return False
-        if state[:2] != (self.launch_window or self.anchor[:2]):
+        if self.stop_on_takeover and state[:2] != (self.launch_window or self.anchor[:2]):
             return self._reject("window")
         try:
             windows = local_apps.Windows()
@@ -427,6 +482,8 @@ class Run:
                 if not windows.opened_main(state[:2], self.launch[0]):
                     return self._reject("launch")
             elif not windows.matches(state[0], self.launch[0]):
+                if not self.stop_on_takeover:
+                    return self._reject("launch")
                 return self._reject("focus" if state[:2] == self.anchor[:2] else "window")
         except OSError:
             return self._reject("focus")
@@ -468,7 +525,7 @@ class Run:
             state = self.desktop.state()
             if not state:
                 self._reject("focus")
-            elif self.activity.check(state):
+            elif not self.stop_on_takeover or self.activity.check(state):
                 return state
             else:
                 self._reject("input")
@@ -813,7 +870,7 @@ class Run:
             self.closed
             or self.is_set()
             or self.revoked
-            or self.before_launch_frame(item.get("frame_seq"))
+            or (self.stop_on_takeover and self.before_launch_frame(item.get("frame_seq")))
             or item.get("flow_task") != self.task_id
             or item.get("mode") != "drive"
             or not isinstance(size, list)
@@ -826,6 +883,8 @@ class Run:
         key = (op, str(parts[1]) if len(parts) > 1 else "")
         if key in self.writes or self.processed >= 24:
             return self._result("waiting")
+        if not self.prepare_frame(frames, item.get("frame_seq"), named=op not in ("track", "export")):
+            return self._result("refresh")
         self.processed += 1
         try:
             if op == "track":
@@ -855,6 +914,10 @@ class Run:
             # The user spoke during an uncommitted lookup. The server owns
             # resume/cancel. Never mark a dispatched operation as resumable.
             return self._result("held")
+        if not self.stop_on_takeover and not self.is_set() and result["status"] == "takeover":
+            if not self.sent:
+                return self._result("refresh")
+            result = self._result("unknown")
         if self.sent or (op not in ("read", "wait") and result["status"] == "verified"):
             self.writes.add(key)
         if result["status"] not in ("verified", "missing"):

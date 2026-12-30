@@ -31,14 +31,17 @@ from windows.quick import (
 def test_frame_cache_is_optional_bounded_and_never_defaults_to_the_latest():
     from windows.miniskydive_win import _FramePublisher
 
-    async def send(_):
-        return None
+    async def send(data):
+        if isinstance(data, str):
+            assert "foreground" not in data and "998877" not in data
 
     async def check():
         enabled = False
         frames = _FramePublisher(SimpleNamespace(send=send), time.monotonic(), retain_visual=lambda: enabled)
         raw = shot((75, 80))
-        await frames.publish(raw, "meta")
+        await frames.publish(raw, "meta", foreground=(998877, 998878))
+        assert frames.foreground_for(1) == (998877, 998878)
+        assert frames.foreground_for(2) is None
         assert not frames.observed(1) and not frames.latest.jpeg_bytes
         enabled = True
         for _ in range(13):
@@ -51,6 +54,7 @@ def test_frame_cache_is_optional_bounded_and_never_defaults_to_the_latest():
         await frames.publish(large, "meta")
         assert frames.observed(15) is None and frames.observed(16)
         frames.select_target("new")
+        assert frames.foreground_for(1) is None
         assert frames.observed(16) is None
         await frames.publish(raw, "meta")
         frames.clear_visual()
@@ -504,6 +508,205 @@ def shell_click(quick_client, monkeypatch):
     frames.clear_visual = Mock()
     click = SimpleNamespace(verb="click", args={"x": 55, "y": 52})
     return client, desk, frames, click
+
+
+@pytest.fixture
+def follow_windows(shell_click):
+    import transport
+
+    client, desk, frames, click = shell_click
+    client.flow.close()
+    client.stop_on_takeover = False
+    client.flow = transport.flow_desktop.Run(client, "5", "勾选「状态」", lambda: None, desktop=desk)
+    client.flow.vision.target_current = lambda *_: True
+    frames.windows = {7: desk.dock}
+    frames.foreground_for = frames.windows.get
+    return client, desk, frames, click
+
+
+def test_stop_on_takeover_requires_explicit_false(quick_client, monkeypatch, tmp_path):
+    from skydive_agent.config import AppConfig
+
+    client, _, _, transport = quick_client
+    path = tmp_path / "preferences.json"
+    monkeypatch.setattr(transport.ms, "_win_settings_path", lambda: path)
+    monkeypatch.setattr(transport, "list_windows_displays", list)
+    monkeypatch.setattr(transport, "load_config", lambda _: AppConfig())
+    assert transport.preferences()["stop_on_takeover"] is True
+    for bad in ("false", 0, None):
+        with pytest.raises(ValueError, match="stop_on_takeover"):
+            transport.save_options({"stop_on_takeover": bad})
+    config = transport.save_options({"stop_on_takeover": False})
+    assert transport.preferences()["stop_on_takeover"] is False
+    client.options(config)
+    assert not client.stop_on_takeover
+    assert client.flow.stop_on_takeover  # The current task retains the original policy.
+    assert transport.save_options({"stop_on_takeover": True})["stop_on_takeover"] is True
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_focus_race_at_native_dispatch_distinguishes_partial_input(follow_windows, committed):
+    client, desk, frames, _ = follow_windows
+    client.executor.input_commits = 0
+    desk.front = desk.origin
+    frames.windows[7] = desk.front
+
+    async def worker(*_):
+        assert not await asyncio.to_thread(client._input_cancelled)
+        client.executor.input_commits += int(committed)
+        desk.front = desk.other
+        assert await asyncio.to_thread(client._input_cancelled)
+        return SimpleNamespace(ok=False, error="superseded")
+
+    client.executor.execute.side_effect = worker
+    cmd = SimpleNamespace(verb="type", args={"text": "sample"})
+    result = asyncio.run(client._execute_frame_action(cmd, None, frames, 7))
+    assert result == (False, "input_unverified" if committed else "foreground_changed")
+    assert client.flow.closed == committed and not client.flow.revoked
+    client.executor.execute.assert_awaited_once()
+
+
+def test_navigation_ignores_input_but_drops_old_labels_on_switch(follow_windows):
+    _, desk, _, _ = follow_windows
+    nav = guarded_ui.Navigation("选中「状态」", stop_on_takeover=False)
+    nav.begin(desk, desk.dock[0])
+    desk.down.add(1)
+    desk.stamp += 1
+    assert not nav.is_set()
+    desk.front = desk.other
+    assert nav.select("状态") == (False, "nav_missing")
+    assert not nav.cancel.is_set()
+    nav.begin(desk, desk.other[0])
+    assert not nav.is_set()
+    nav.cancel.set()
+    assert nav.is_set()
+
+
+def test_named_burst_after_dock_return_does_not_require_a_new_model_turn(follow_windows):
+    client, desk, frames, _ = follow_windows
+    run = client.flow
+    assert run.prepare_frame(frames, 7, named=True) and run._bind()
+    assert desk.front == desk.origin and desk.restores == 1
+    assert run.prepare_frame(frames, 7, named=True)
+    assert not run.prepare_frame(frames, 7)
+    desk.front = desk.other
+    assert not run.prepare_frame(frames, 7, named=True)
+
+
+def test_verified_opening_can_handoff_a_fresh_screen_without_retargeting_labels(follow_windows, monkeypatch):
+    import local_start
+
+    _, desk, _, _ = follow_windows
+    monkeypatch.setattr(local_start.guarded_ui, "Desktop", lambda: desk)
+    job = local_start.Opening(stop_on_takeover=False, anchor=desk.state(), expiry=time.monotonic() + 2)
+    desk.front = desk.other
+    assert job.current()
+    job.labels = ("设置",)
+    assert not job.current()
+    desk.front = desk.dock
+    desk.stamp += 1
+    assert job.current()
+    job.cancel.set()
+    assert not job.current()
+
+
+def test_manual_switch_while_waiting_for_registered_launch(follow_windows, monkeypatch):
+    import transport
+
+    client, desk, _, _ = follow_windows
+    apps = transport.flow_desktop.local_apps
+    win = SimpleNamespace(matches=lambda hwnd, app: hwnd == desk.app[0] and "notepad.exe" in app.processes)
+    monkeypatch.setattr(apps, "Windows", lambda: win)
+
+    async def check():
+        desk.front = desk.other
+        desk.stamp += 1
+        item = {"mode": "drive", "cmd_id": "7", "flow_task": "5", "launch": ["open_app", "记事本"]}
+        job = asyncio.create_task(client.execute_launch(item))
+        await asyncio.sleep(0.04)
+        assert not job.done()
+        desk.front = desk.app
+        desk.stamp += 1
+        return await asyncio.wait_for(job, 1.0)
+
+    assert asyncio.run(check()) == (True, None)
+    client.executor.execute.assert_awaited_once()
+    assert client.flow.anchor[:2] == desk.app
+
+
+def test_multi_application_round_trip_and_input_stamp(follow_windows):
+    client, desk, frames, click = follow_windows
+    run = client.flow
+    assert not run.activity.available
+    key = SimpleNamespace(verb="hotkey", args={"keys": ["alt", "tab"]})
+
+    async def dispatch(*_):
+        desk.stamp += 1
+        if desk.front == desk.dock:
+            desk.front = None
+            asyncio.get_running_loop().call_later(0.04, setattr, desk, "front", desk.app)
+        else:
+            desk.front = desk.app if desk.front == desk.other else desk.other
+        return SimpleNamespace(ok=True, error=None)
+
+    client.executor.execute.side_effect = dispatch
+    for seq, expected in enumerate((desk.app, desk.other, desk.app, desk.other), 7):
+        frames.windows[seq] = desk.front
+        frames.latest = replace(frames.latest, seq=seq)
+        desk.stamp += 3
+        desk.down.add(1)
+        assert asyncio.run(client._execute_frame_action(click if seq == 7 else key, None, frames, seq)) == (True, None)
+        assert run.anchor[:2] == expected and not run.lost()
+        assert asyncio.run(client._execute_frame_action(key, None, frames, seq)) == (False, "foreground_changed")
+    assert client.executor.execute.await_count == 4 and not run.activity.intervened
+    assert frames.clear_visual.call_count == 4
+
+
+@pytest.mark.parametrize("verb", ["type", "click", "press", "scroll", "nav", "move", "drag"])
+def test_manual_switch_requires_the_new_window_picture(follow_windows, verb):
+    client, desk, frames, _ = follow_windows
+    desk.front = desk.app
+    stale = SimpleNamespace(verb=verb, args={})
+    assert asyncio.run(client._execute_frame_action(stale, None, frames, 7)) == (False, "foreground_changed")
+    client.executor.execute.assert_not_awaited()
+    frames.windows[8] = desk.app
+    desk.stamp += 1
+    key = SimpleNamespace(verb="press", args={"keys": ["tab"]})
+    assert asyncio.run(client._execute_frame_action(key, None, frames, 8)) == (True, None)
+    assert client.flow.anchor[:2] == desk.app and not client.flow.revoked
+    client.executor.execute.assert_awaited_once()
+
+
+def test_named_action_rebinds_between_frames_only(follow_windows):
+    client, desk, frames, _ = follow_windows
+    run = client.flow
+    desk.front = desk.app
+    run._named = Mock(return_value={"status": "verified", "sent": False})
+    item = {"flow": ["check", "状态", True], "flow_task": "5", "frame_seq": 7, "mode": "drive", "size": [400, 300]}
+    assert asyncio.run(run.execute(item, frames)) == {"status": "refresh", "sent": False}
+    assert not run.closed and not run.writes
+    run._named.assert_not_called()
+    frames.windows[8] = desk.app
+    assert asyncio.run(run.execute(dict(item, frame_seq=8), frames))["status"] == "verified"
+    assert run.anchor[:2] == desk.app
+    run._named.assert_called_once()
+
+
+@pytest.mark.parametrize("reason", ["replacement", "manual_hold", "voice_hold", "typing_task", "close", "control_hold"])
+def test_following_windows_preserves_explicit_interruptions(follow_windows, reason):
+    client, _, frames, click = follow_windows
+    run = client.flow
+    if reason == "replacement":
+        run.close()
+        client.flow = None
+    elif reason == "close":
+        run.close()
+    else:
+        setattr(client, reason, True)
+    assert run.is_set() and not run.prepare_frame(frames, 7)
+    if reason != "replacement":
+        assert not asyncio.run(client._execute_frame_action(click, None, frames, 7))[0]
+    client.executor.execute.assert_not_awaited()
 
 
 @pytest.mark.parametrize("start", ["immediate", "taskbar", "previous", "no_foreground"])

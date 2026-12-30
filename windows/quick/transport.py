@@ -48,6 +48,7 @@ def preferences():
         local_workflows=True,
         local_web_commands=True,
         guarded_navigation=True,
+        stop_on_takeover=True,
         display_target="auto",
         device_target="windows",
         capture_max_edge=cfg.agent.watch_max_edge,
@@ -58,6 +59,7 @@ def preferences():
     )
     s = ms._load_saved_win_settings()
     c.update({k: s[k] for k in c if k in s})
+    c["stop_on_takeover"] = c["stop_on_takeover"] is not False
     c["modelProfiles"] = model_profiles.options(s, cfg.llm)
     c["reasoning_effort"] = c["modelProfiles"][0]["reasoning_effort"]
     c["hasKey"] = c["modelProfiles"][0]["hasKey"]
@@ -104,6 +106,8 @@ def save_options(fields):
     p = preferences()
     allowed = (set(p) - {"zh", "displays", "hasKey", "hasAsrKey", "modelProfiles"}) | {"token", "asr_api_key"}
     record = {k: v.strip() if isinstance(v, str) else v for k, v in fields.items() if k in allowed}
+    if "stop_on_takeover" in record and type(record["stop_on_takeover"]) is not bool:
+        raise ValueError("stop_on_takeover")
     for key in ("token", "asr_api_key"):
         if not record.get(key):
             record.pop(key, None)
@@ -180,6 +184,7 @@ class Client(ms.MiniSkydiveWindowsClient):
         return (*caps, "quick_launch_ack_v1", "quick_caption_v1") if getattr(self, "owns_backend", False) else caps
 
     flow = None
+    stop_on_takeover = True
     allow_flow = False
     allow_direct = False
     typing_task = None
@@ -222,6 +227,7 @@ class Client(ms.MiniSkydiveWindowsClient):
         self.display_target = self.executor.display_target = p["display_target"]
         self.tts_enabled = p["tts_enabled"]
         self.virtual_cursor_enabled = p["virtual_cursor"]
+        self.stop_on_takeover = p.get("stop_on_takeover") is not False
         self.allow_navigation = p.get("guarded_navigation", True) is True and p["device_target"] == "windows"
         self.allow_flow = (
             self.allow_navigation and p.get("local_workflows", True) is True and p.get("local_app_commands", True) is True
@@ -252,6 +258,14 @@ class Client(ms.MiniSkydiveWindowsClient):
 
     def retain_visual(self):
         return self.allow_flow and self.owns_backend and not self.control_hold and not self.stop_flag.is_set()
+
+    def capture_foreground(self):
+        # The first frame can precede task.updated, so record it even before Run exists.
+        run = self.flow
+        if getattr(run, "stop_on_takeover", self.stop_on_takeover):
+            return None
+        desktop = run.desktop if run else guarded_ui.Desktop()
+        return desktop.identity(desktop.user.GetForegroundWindow())
 
     def _capture_flow(self):
         return ms.capture_windows_screen(max_edge=self.max_edge, jpeg_quality=self.jpeg_quality,
@@ -316,6 +330,8 @@ class Client(ms.MiniSkydiveWindowsClient):
             return False, "superseded"
         if self.voice_hold or self.manual_hold or self.typing_task:
             return False, "visual_target_changed"
+        if not run.stop_on_takeover and not run.revoked:
+            return False, "foreground_changed"
         return False, "desktop_taken_over"
 
     def _post_net(self, kind, payload):
@@ -325,7 +341,7 @@ class Client(ms.MiniSkydiveWindowsClient):
             self._cancel_navigation()
             data = payload.get("data", {})
             if self.allow_navigation and not self.live_on:
-                self.navigation = guarded_ui.Navigation(data.get("text", ""))
+                self.navigation = guarded_ui.Navigation(data.get("text", ""), stop_on_takeover=self.stop_on_takeover)
             payload = {**payload, "data": {
                 **data, "guarded_navigation": self.navigation is not None, "control_revision": self.control_revision,
             }}
@@ -426,14 +442,17 @@ class Client(ms.MiniSkydiveWindowsClient):
         action = flow_desktop.launch_command(item.get("launch"))
         if not action:
             return False, "launch_unverified"
-        if run.lost():
+        # A registered launch has no coordinates or text destination. In
+        # follow mode only cancellation can veto it. Still verify the target.
+        cancelled = run.lost if run.stop_on_takeover else run.is_set
+        if cancelled():
             return self._veto(run)
         run.launch_ids.add(cid)
         if self.navigation:
             self.navigation.anchor = None
         # Recheck after resolving a name or shortcut, immediately before
         # handing it to Windows. An uncertain launch is never retried here.
-        with flow_desktop.checked_dispatch(run.lost):
+        with flow_desktop.checked_dispatch(cancelled):
             result = await self.executor.execute(action, None)
         if run.is_set():
             return False, "superseded"
@@ -447,7 +466,7 @@ class Client(ms.MiniSkydiveWindowsClient):
             return True, None
         if run.is_set():
             return False, "superseded"
-        if run.stop_reason in ("input", "window"):
+        if run.stop_on_takeover and run.stop_reason in ("input", "window"):
             return False, "desktop_taken_over"
         return False, "launch_unverified"
 
@@ -455,13 +474,14 @@ class Client(ms.MiniSkydiveWindowsClient):
         run = self.flow
         if self.input_blocked():
             return self._veto(run) if run else (False, "superseded")
-        if run and run.before_launch_frame(frame_seq) and parsed.verb in (
+        if run and parsed.verb in (
             "click", "double_click", "right_click", "move", "drag", "mouse_down", "scroll",
             "type", "hotkey", "press", "nav",
         ):
-            # Never carry a buffered command from the launcher's image into
-            # the app. Ask the backend to re-evaluate a fresh observation.
-            return False, "visual_target_changed"
+            if not run.prepare_frame(frames, frame_seq):
+                return self._veto(run)
+            if run.before_launch_frame(frame_seq):
+                return False, "visual_target_changed"
         if run and run.refresh_required and parsed.verb in ("click", "double_click", "right_click", "drag",
                                                            "hotkey", "type", "press", "scroll", "nav"):
             run.refresh_required = False
@@ -496,6 +516,7 @@ class Client(ms.MiniSkydiveWindowsClient):
                 return False, "nav_interrupted"
             return await asyncio.to_thread(chain.select, parsed.args["text"])
         destination = hwnd = expected = point = None
+        shell = False
         if chain:
             chain.anchor = None
         if (run or chain) and parsed.verb in ("click", "double_click", "right_click", "mouse_down", "drag"):
@@ -513,7 +534,10 @@ class Client(ms.MiniSkydiveWindowsClient):
                         if not destination or destination[1] == os.getpid():
                             return False, "visual_target_changed"
                         if parsed.verb in ("click", "double_click") and parsed.args.get("button", "left") == "left":
-                            expected = run.launcher_target(destination)
+                            if run.stop_on_takeover:
+                                expected = run.launcher_target(destination)
+                            else:
+                                shell = flow_desktop.local_apps.Windows().is_launcher(destination)
                     if chain and parsed.verb == "click" and parsed.args.get("button", "left") == "left":
                         hwnd = clicked
                 except (ValueError, OSError, TypeError):
@@ -526,10 +550,20 @@ class Client(ms.MiniSkydiveWindowsClient):
         ):
             if run.lost():
                 return self._veto(run)
-            with run.injecting(destination, launcher_point=point if expected else None):
+            origin = run.anchor[:2]
+            with run.injecting(destination, launcher_point=point if expected or shell else None):
+                commits = getattr(self.executor, "input_commits", None)
                 result = await super()._execute_frame_action(parsed, target, frames, frame_seq)
                 if run.revoked:
                     return False, "desktop_taken_over"
+                if run.dispatch_changed:
+                    if run.is_set():
+                        return False, "superseded"
+                    if not result[0] and commits is not None and commits == self.executor.input_commits:
+                        return False, "foreground_changed"
+                    # A partial drag or text chunk must never be replayed.
+                    run.closed = True
+                    return False, "input_unverified"
                 if not result[0]:
                     return result
                 accepted = (
@@ -539,6 +573,16 @@ class Client(ms.MiniSkydiveWindowsClient):
                     # The OS may already have received the action. Never let
                     # a pause be mistaken for a retryable stale observation.
                     return False, "superseded" if run.is_set() else "desktop_taken_over"
+            if shell:
+                await run.follow_shell(origin, destination)
+                if run.is_set():
+                    return False, "superseded"
+            if not run.stop_on_takeover and (shell or not run.anchor or origin != run.anchor[:2]):
+                # Discard buffered navigation after activation. A successful
+                # click has already been sent and must not be retried.
+                run.launch_frame = frames.latest.seq if frames.latest else frame_seq
+                frames.clear_visual()
+                return result
             if expected:
                 # Watch input again while the shell activates the application.
                 # Do not ACK the click early or start a nav chain on Explorer.

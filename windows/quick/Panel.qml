@@ -155,6 +155,7 @@ Window {
         localWorkflows.checked=v.local_workflows
         localWeb.checked=v.local_web_commands
         quickPlan.checked=v.guarded_navigation
+        takeover.checked=v.stop_on_takeover!==false
         captions.checked=v.route_replies_to_captions
         theme.selected=index(themes,v.theme)
         language.selected=index(langList,v.ui_language)
@@ -177,6 +178,7 @@ Window {
             local_workflows:localWorkflows.checked,
             local_web_commands:localWeb.checked,
             guarded_navigation:quickPlan.checked,
+            stop_on_takeover:takeover.checked,
             theme:themes[theme.selected],ui_language:langList[language.selected]
         }
         if(!rec.profileName){
@@ -647,6 +649,8 @@ Window {
                 Page {
                     Head{text:panel.t("操作设备","Control target")}
                     Rail {id:device;options:["Windows","Android · ADB"]}
+                    Toggle{id:takeover;objectName:"stopOnTakeover";visible:!device.selected;text:panel.t("接管时自动停止","Stop on manual takeover")}
+                    Foot{visible:takeover.visible && !takeover.checked;text:panel.t("点击、按键和切换窗口时任务会继续。新窗口画面可能发送给当前模型。按 Esc 或点停止可中断。","Tasks continue through clicks, keystrokes and window changes. New windows may be visible to the model. Press Esc or click Stop to interrupt.")}
                     Toggle{id:quickPlan;visible:!device.selected;text:panel.t("加速指令和连续导航","Speed up actions and navigation")}
                     Foot{visible:quickPlan.visible && quickPlan.checked;text:panel.t("模型输出完整动作后立即执行，逐项核对。打字或说话可暂缓下一步，直接发新指令会切换任务。","Complete streamed actions run as they arrive, with individual checks. Start typing or speaking to hold the next action. Submit a new command to switch tasks.")}
                     Toggle{id:localApps;visible:!device.selected;text:panel.t("在本机打开或切换常用应用","Open or switch supported apps locally")}

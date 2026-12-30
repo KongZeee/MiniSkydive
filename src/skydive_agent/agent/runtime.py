@@ -1317,6 +1317,7 @@ class SkyDiveRuntime:
         quick_plan = paused_desktop and suitable(goal)
         flow = Receipts()
         stale_targets = 0
+        foreground_refreshes = 0
         flow_hint = ""
         if (
             self.quick_flow and track_wait and self.duplex_control and not instant_clear
@@ -1888,6 +1889,11 @@ class SkyDiveRuntime:
                             if res.receipt == {"status": "held", "sent": False}:
                                 res = await self.executor.execute(cmd, latest_attached)
                                 await self.wait_for_dispatch()
+                            if res.receipt == {"status": "refresh", "sent": False}:
+                                flow.pending = False
+                                nav_outcome = "foreground_changed"
+                                await self._emit("action.result", step=step, **res.to_dict())
+                                return
                             step_results.append(res)
                             confirmed = flow.accept(record, res.receipt)
                             if (res.receipt or {}).get("sent") or flow.pending:
@@ -1948,7 +1954,10 @@ class SkyDiveRuntime:
                             origin = latest_attached if use_flow and latest_attached is not None else self._latest_frame
                             res = await self.executor.execute(cmd, origin)
                         if self.quick_flow and not res.ok and (
-                            res.error in ("desktop_taken_over", "visual_target_changed", "launch_unverified")
+                            res.error in (
+                                "desktop_taken_over", "visual_target_changed", "foreground_changed",
+                                "input_unverified", "launch_unverified",
+                            )
                             or cmd.verb in ("open_app", "open_url")
                         ):
                             nav_outcome = res.error
@@ -2107,25 +2116,45 @@ class SkyDiveRuntime:
                         quick_qwen and compact_task and parser.first == "click" and len(step_results) == 1
                         and step_results[0].ok and not step_results[0].error
                     )
-                    if (parser.blocked and not (focused or reobserve)) or nav_outcome or not step_results:
+                    if nav_outcome != "foreground_changed" and (
+                        (parser.blocked and not (focused or reobserve)) or nav_outcome or not step_results
+                    ):
                         quick_plan = False
                 if pending_answer:
                     raw_action_text = "done"
-                if (color_grid or icons) and not step_results:
+                if nav_outcome == "foreground_changed":
+                    # Only the executed prefix belongs in history. Discard the
+                    # rest of this stream, including any premature completion.
+                    raw_action_text = "\n".join(r.command.raw for r in step_results) or "noop"
+                if (color_grid or icons) and not step_results and nav_outcome != "foreground_changed":
                     self.history.log_actions(step, "noop", [], ttft_ms=ttft_ms)
                     final_status = "unverified"
                     break
                 if blocked_repeat:
                     raw_action_text = "# unchanged target, duplicate input withheld"
                 self.history.log_actions(step, raw_action_text, step_results, ttft_ms=ttft_ms)
-                if nav_outcome == "visual_target_changed" and stale_targets < 2 and not step_results:
-                    stale_targets += 1
-                    note = "The target moved. No input was sent. Re-evaluate the latest screen."
+                if nav_outcome == "foreground_changed" or (
+                    nav_outcome == "visual_target_changed" and stale_targets < 2 and not step_results
+                ):
+                    if nav_outcome == "foreground_changed":
+                        # One new observation per change within the normal task step budget.
+                        foreground_refreshes += 1
+                        note = "Window changed. Re-evaluate the new screen. The pending action was not sent."
+                        if step_results:
+                            note += " Already executed, do not repeat: " + raw_action_text[:1200]
+                            any_gui_executed_in_task |= bool(flow.dispatched or inputs_completed)
+                    else:
+                        stale_targets += 1
+                        note = "The target moved. No input was sent. Re-evaluate the latest screen."
                     self.memory.append_assistant("# " + note, tag=f"fast_stale_step_{step}")
                     pending_fast_frame, fresh = await self._capture_post_action_frame(
                         f"refresh_target_{step}", fresh_after=time.time(),
                     )
                     if fresh and pending_fast_frame is not None:
+                        if step_results:
+                            all_steps.append({
+                                "step": step, "actions": [r.to_dict() for r in step_results], "reflection": None,
+                            })
                         pending_fast_summary = note
                         from_reflect = False
                         continue
@@ -2221,7 +2250,7 @@ class SkyDiveRuntime:
                         break
                     continue
 
-                if stale_targets and not inputs_completed and not tools_ran and any(
+                if (stale_targets or foreground_refreshes) and not inputs_completed and not tools_ran and any(
                     r.command.verb == "done" for r in step_results
                 ):
                     # A prior refused click and a textual completion claim are not a receipt.

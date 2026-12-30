@@ -85,6 +85,7 @@ class Opening:
     cancel: threading.Event = field(default_factory=threading.Event)
     anchor: tuple | None = None
     expiry: float = 0.0
+    stop_on_takeover: bool = True
 
     def run(self):
         if self.cancel.is_set():
@@ -103,7 +104,7 @@ class Opening:
             anchor = self._confirm_page(desktop)
         else:
             return False
-        if not anchor or self.cancel.is_set() or desktop.state() != anchor:
+        if self.cancel.is_set() or not guarded_ui.same_window(anchor, desktop.state(), self.stop_on_takeover):
             return False
         self.anchor = anchor
         self.expiry = time.monotonic() + 10
@@ -115,7 +116,7 @@ class Opening:
         owner = None
         while not self.cancel.wait(0.06) and time.monotonic() < until:
             state = desktop.state()
-            if owner and state != owner:
+            if owner and not guarded_ui.same_window(owner, state, self.stop_on_takeover):
                 break
             if not state or windows.executable(state[0]) not in local_web._BROWSERS:
                 continue
@@ -132,11 +133,16 @@ class Opening:
         return None
 
     def current(self):
+        # A verified opening handed to the model always gets a fresh baseline.
+        # A local chain of labels, however, still belongs to its named window.
         return bool(
             self.anchor
             and not self.cancel.is_set()
             and time.monotonic() < self.expiry
-            and guarded_ui.Desktop().state() == self.anchor
+            and (
+                (not self.stop_on_takeover and not self.labels)
+                or guarded_ui.same_window(self.anchor, guarded_ui.Desktop().state(), self.stop_on_takeover)
+            )
         )
 
     def select(self, dock, cancel, progress, zh):
@@ -149,4 +155,4 @@ class Opening:
         if not active or active.value != self.anchor[:2] or not self.current():
             return "unverified", ""
         plan = guarded_ui.Continuation(active.name, self.labels, active.value)
-        return guarded_ui.run(plan, dock, cancel, progress, zh)
+        return guarded_ui.run(plan, dock, cancel, progress, zh, stop_on_takeover=self.stop_on_takeover)

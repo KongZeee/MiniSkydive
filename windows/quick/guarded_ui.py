@@ -207,11 +207,17 @@ class Desktop:
         return None
 
 
-class Navigation:
-    """One input owner. A focus change, human input, new request or stop invalidates the chain."""
+def same_window(anchor, state, stop_on_takeover):
+    """A named target always needs the original HWND and process. The input stamp is optional."""
+    return bool(anchor and state and (anchor == state or (not stop_on_takeover and anchor[:2] == state[:2])))
 
-    def __init__(self, goal, stop=None):
+
+class Navigation:
+    """A chain of named selections on one window, scoped to a single task."""
+
+    def __init__(self, goal, stop=None, *, stop_on_takeover=True):
         self.goal = goal
+        self.stop_on_takeover = stop_on_takeover
         self.stop = stop
         self.cancel = threading.Event()
         self.desktop = None
@@ -226,7 +232,7 @@ class Navigation:
     def begin(self, desktop, hwnd):
         self.anchor = None
         state = desktop.state()
-        if hwnd and (not state or state[0] != hwnd):
+        if self.stop_on_takeover and hwnd and (not state or state[0] != hwnd):
             self.cancel.set()
         if hwnd and state and state[0] == hwnd and not self.cancel.is_set():
             self.desktop = desktop
@@ -238,8 +244,11 @@ class Navigation:
 
     def _same_target(self):
         state = self.desktop.state()
-        if state == self.anchor:
+        if same_window(self.anchor, state, self.stop_on_takeover):
             return True
+        if not self.stop_on_takeover:
+            self.anchor = None
+            return False
         if (
             state and state[:2] == self.anchor[:2] and hasattr(self.desktop, "motion_at")
             and not any(self.desktop.key_down(button) for button in (1, 2, 4, 5, 6))
@@ -271,7 +280,7 @@ class Navigation:
             return False, "nav_missing"
         position = named_position(self.goal, label, self.position)
         if position is None or label in self.labels or len(self.labels) >= 3 or self.is_set():
-            return False, "nav_interrupted"
+            return False, "nav_missing" if not self.anchor else "nav_interrupted"
         self.labels.add(label)
         self.position = position
         until = time.monotonic() + 0.65
@@ -292,7 +301,7 @@ class Navigation:
         return False, "nav_interrupted"
 
 
-def run(plan, dock, cancel, progress, zh):
+def run(plan, dock, cancel, progress, zh, *, stop_on_takeover=True):
     """Resolve just the named window. A partial selection never triggers a model retry."""
     resume = isinstance(plan, Continuation)
     name, labels = (plan.name, plan.labels) if resume else plan
@@ -318,7 +327,9 @@ def run(plan, dock, cancel, progress, zh):
     if not target:
         return "no_target", ""
     hwnd, pid = target
-    if cancel.is_set() or not before or before[0] not in (dock, hwnd) or desktop.state() != before:
+    if cancel.is_set() or not same_window(before, desktop.state(), stop_on_takeover):
+        return "unconfirmed", ""
+    if stop_on_takeover and before[0] not in (dock, hwnd):
         return "unconfirmed", ""
     if before[0] != hwnd:
         desktop.user.SetForegroundWindow(wt.HWND(hwnd))
@@ -327,12 +338,14 @@ def run(plan, dock, cancel, progress, zh):
             if (
                 cancel.wait(0.015)
                 or time.monotonic() >= deadline
-                or desktop.user.GetForegroundWindow() != dock
+                or (stop_on_takeover and desktop.user.GetForegroundWindow() != dock)
             ):
                 break
     if cancel.is_set() or desktop.named_window(name) != target:
         return "unconfirmed", ""
-    chain = Navigation(" ".join("「" + label + "」" for label in labels), stop=cancel)
+    chain = Navigation(
+        " ".join("「" + label + "」" for label in labels), stop=cancel, stop_on_takeover=stop_on_takeover,
+    )
     chain.begin(desktop, hwnd)
     if not chain.anchor or chain.anchor[1] != pid:
         return "unconfirmed", ""

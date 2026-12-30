@@ -252,6 +252,40 @@ def test_actual_line_worker(tmp_path, case, status, source):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("source", ["text", "voice"])
+def test_window_changes_discard_unsent_suffix_without_replaying_verified_work(tmp_path, source):
+    async def run():
+        rt, model, calls, _ = make_rt(tmp_path, source=source)
+        writes = []
+        seen = []
+
+        async def stream(messages):
+            seen.append(messages)
+            # Only the first proposal includes the already verified checkbox.
+            yield (FIRST if len(seen) == 1 else "") + SECOND + "done\n"
+
+        async def execute(cmd, frame):
+            op = cmd.args["record"][0]
+            calls.append((op, frame.ts))
+            if op == "fill" and len(seen) <= 3:
+                return ActionResult(cmd, ok=False, receipt={"status": "refresh", "sent": False})
+            writes.append(op)
+            return ActionResult(cmd, ok=True, receipt={"status": "verified", "sent": True})
+
+        rt.executor.execute = execute
+        model.stream_fast_action = stream
+        try:
+            result = await asyncio.wait_for(rt.submit_text(GOAL, source=source), 3)
+            assert result["status"] == "completed", result
+            assert writes == ["check", "fill"]
+            assert len(seen) == 4 and len({ts for _, ts in calls}) == 4
+            assert "check" in json.dumps(seen[1], ensure_ascii=False)
+        finally:
+            await rt.aclose()
+
+    asyncio.run(run())
+
+
 def test_verified_end_state_does_not_wait_for_another_token(tmp_path):
     async def run():
         rt, model, calls, _ = make_rt(tmp_path, "no_trailer")

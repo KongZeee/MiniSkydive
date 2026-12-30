@@ -450,6 +450,8 @@ class _FramePublisher:
         self._seq = 0
         self._lock = asyncio.Lock()
         self._recent: deque[ScreenFrame] = deque(maxlen=32)
+        # Foreground identity stays local. It must never enter the wire metadata.
+        self._windows = deque(maxlen=self._recent.maxlen)
         self._retain_visual = retain_visual
         self._visual: deque[ScreenFrame] = deque(maxlen=12)
         self._visual_lock = threading.Lock()
@@ -465,6 +467,7 @@ class _FramePublisher:
             self.display_target = target
             self.generation += 1
             self._recent.clear()
+            self._windows.clear()
             self.clear_visual()
         return self.generation
 
@@ -485,8 +488,11 @@ class _FramePublisher:
         key = str(seq)
         return next((f for f in reversed(self._recent) if str(f.seq) == key), None)
 
+    def foreground_for(self, seq):
+        return next((window for key, window in reversed(self._windows) if key == seq), None)
+
     async def publish(
-        self, frame: ScreenFrame, event_type: str, *, generation: int | None = None, **data: Any,
+        self, frame: ScreenFrame, event_type: str, *, generation: int | None = None, foreground=None, **data: Any,
     ) -> bool:
         # Both the video loop and the on-demand response use this path.
         # Keep the JPEG and its reference paired while websocket.send yields.
@@ -503,6 +509,7 @@ class _FramePublisher:
                 # Keep the legacy geometry cache pixel-free. Only a negotiated
                 # Quick client needs a small, separate window of original images.
                 self._recent.append(replace(frame, seq=self._seq, jpeg_bytes=b""))
+                self._windows.append((self._seq, foreground))
                 if self._retain_visual and self._retain_visual():
                     with self._visual_lock:
                         self._visual.append(replace(frame, seq=self._seq))
@@ -2106,6 +2113,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
         self.net_loop = asyncio.get_running_loop()
         self._live_state_event = asyncio.Event()
         t0 = time.monotonic()
+        foreground = getattr(self, "capture_foreground", lambda: None)
 
         while not self.stop_flag.is_set():
             try:
@@ -2148,6 +2156,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                     async def _upload_fresh_baseline(*, request_id: str | None = None) -> bool:
                         target = self.display_target
                         generation = frames.select_target(target)
+                        window = foreground()
                         try:
                             frame = await asyncio.to_thread(
                                 capture_windows_screen,
@@ -2169,6 +2178,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                             data = {"request_id": request_id, "ok": True}
                         sent = await frames.publish(
                             frame, event, generation=generation, **data,
+                            foreground=window if window == foreground() else None,
                             display=int(frame.display_id) if str(frame.display_id or "").isdigit() else 1,
                             display_bounds=list(frame.display_bounds) if frame.display_bounds else None,
                         )
@@ -2224,6 +2234,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                             generation = frames.select_target(target)
                             try:
                                 if self.live_on:
+                                    window = foreground()
                                     if stream is None or frames.latest is None:
                                         stream = _LiveScreenCapture()
                                     sample = await asyncio.to_thread(
@@ -2248,6 +2259,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                                 frame,
                                 "media.frame.meta",
                                 generation=generation,
+                                foreground=window if window == foreground() else None,
                                 display=int(frame.display_id) if str(frame.display_id or "").isdigit() else 1,
                                 display_bounds=list(frame.display_bounds) if frame.display_bounds else [self.origin_x, self.origin_y, self.screen_w, self.screen_h],
                                 width=frame.width,
