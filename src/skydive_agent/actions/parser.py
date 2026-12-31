@@ -24,7 +24,7 @@ _OVERLAY_ALIASES = {
 _OVERLAY_OPTIONS = {
     "pen": {"color", "width", "ttl"},
     "marker": {"color", "width", "ttl"},
-    "label": {"color", "bg", "ttl"},
+    "label": {"color", "background", "bg", "ttl"},
     "caption": {"ttl"},
     "clear": set(),
 }
@@ -95,6 +95,14 @@ def _strip_inline_comment(body: str) -> str:
     return body
 
 
+def _ink_color(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    if value.lower() in _INK_COLORS:
+        return value.lower()
+    return value if re.fullmatch(r"#[0-9a-fA-F]{6}", value) else None
+
+
 def _parse_overlay_options(body: str, allowed: set[str]) -> tuple[str, dict] | None:
     """Peel trailing key=value overlay options from the right (stops at closing quotes)."""
     body = _strip_inline_comment(body)
@@ -108,12 +116,11 @@ def _parse_overlay_options(body: str, allowed: set[str]) -> tuple[str, dict] | N
         if len(pieces) < 2 or key in args:
             return None
         body = pieces[0]
-        if key == "color":
-            if value.lower() in _INK_COLORS:
-                value = value.lower()
-            elif not re.fullmatch(r"#[0-9a-fA-F]{6}", value):
+        if key in ("color", "background"):
+            color = _ink_color(value)
+            if color is None:
                 return None
-            args[key] = value
+            args[key] = color
         elif key == "width":
             raw_w = value.lower().removesuffix("px")
             width = float(raw_w)
@@ -229,6 +236,13 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
             obj = json.loads(line)
             if isinstance(obj, dict) and isinstance(obj.get("verb"), str):
                 verb = obj["verb"].strip().lower()
+                if verb == "label":
+                    for key in ("color", "background"):
+                        if key in obj:
+                            color = _ink_color(obj[key])
+                            if color is None:
+                                return None
+                            obj[key] = color
                 return ActionCommand(verb=verb, args={k: v for k, v in obj.items() if k != "verb"}, raw=line)
         except json.JSONDecodeError:
             pass

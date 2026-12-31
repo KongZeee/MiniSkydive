@@ -101,17 +101,18 @@ class Window:
         ):
             raise RuntimeError("Foreground window changed")
 
-    def _elements(self, control=None, *, root=None, exact_name=None):
+    def _elements(self, control=None, *, root=None, exact_name=None, condition=None, properties=()):
         api = self.api
         self._guard()
         cache = self._uia.CreateCacheRequest()
-        for prop in ("Name", "AutomationId", "IsEnabled", "IsPassword", "IsOffscreen", "ControlType"):
+        for prop in ("Name", "AutomationId", "IsEnabled", "IsPassword", "IsOffscreen", "ControlType", *properties):
             cache.AddProperty(getattr(api, "UIA_" + prop + "PropertyId"))
-        condition = (
-            self._uia.CreatePropertyCondition(api.UIA_ControlTypePropertyId, control)
-            if control is not None
-            else self._uia.CreateTrueCondition()
-        )
+        if condition is None:
+            condition = (
+                self._uia.CreatePropertyCondition(api.UIA_ControlTypePropertyId, control)
+                if control is not None
+                else self._uia.CreateTrueCondition()
+            )
         if exact_name is not None:
             condition = self._uia.CreatePropertyCondition(api.UIA_NamePropertyId, exact_name)
         parent = self._root if root is None else root
@@ -141,6 +142,79 @@ class Window:
         if not pattern:
             raise RuntimeError("Control does not support this operation")
         return pattern.QueryInterface(getattr(self.api, "IUIAutomation" + name + "Pattern"))
+
+    def _radio_role(self, control, handle):
+        # Win32 BS_PUSHLIKE changes a radio's appearance, not its native button type.
+        if handle:
+            name = ctypes.create_unicode_buffer(256)
+            hwnd = wintypes.HWND(handle)
+            if not self._user.GetClassNameW(hwnd, name, len(name)):
+                raise RuntimeError("Control disappeared")
+            if name.value.casefold() == "button":
+                style = self._user.GetWindowLongW(hwnd, -16) & 0xF  # GWL_STYLE, BS_TYPEMASK
+                return {4: "radio", 9: "radio", 7: "group"}.get(style)
+        if control == self.api.UIA_RadioButtonControlTypeId:
+            return "radio"
+        if control == self.api.UIA_GroupControlTypeId:
+            return "group"
+        return None
+
+    def option_headings(self):
+        """Short static captions for disambiguating a spoken panel name. Never read edit values."""
+        title = (self._root.CurrentName or "").strip()
+        captions = [title] if 2 <= len(title) <= 96 else []
+        for item in self._elements(self.api.UIA_TextControlTypeId):
+            label = (item.CachedName or "").strip()
+            if 2 <= len(label) <= 32 and label.isprintable():
+                captions.append(label)
+                if len(captions) == 16:
+                    break
+        self._guard()
+        return tuple(captions)
+
+    def radio_controls(self, pid):
+        """Read option groups and radio states in one provider traversal."""
+        api = self.api
+        condition = self._uia.CreateOrCondition(
+            self._uia.CreatePropertyCondition(api.UIA_ClassNamePropertyId, "Button"),
+            self._uia.CreateOrCondition(
+                self._uia.CreatePropertyCondition(api.UIA_ControlTypePropertyId, api.UIA_GroupControlTypeId),
+                self._uia.CreatePropertyCondition(api.UIA_ControlTypePropertyId, api.UIA_RadioButtonControlTypeId),
+            ),
+        )
+        properties = ("ProcessId", "NativeWindowHandle", "BoundingRectangle", "SelectionItemIsSelected",
+                      "IsSelectionItemPatternAvailable")
+        for item in self._elements(condition=condition, properties=properties):
+            role = self._radio_role(item.CachedControlType, item.CachedNativeWindowHandle)
+            if not role or not item.CachedIsEnabled or item.CachedProcessId != pid:
+                continue
+            label = (item.CachedName or "").strip()
+            if not label or not label.isprintable() or len(label) > 96:
+                continue
+            r = item.CachedBoundingRectangle
+            if r.right <= r.left or r.bottom <= r.top:
+                continue
+            selected = False
+            if role == "radio":
+                if item.GetCachedPropertyValue(api.UIA_IsSelectionItemPatternAvailablePropertyId):
+                    selected = bool(item.GetCachedPropertyValue(api.UIA_SelectionItemIsSelectedPropertyId))
+                else:
+                    selected = bool(self._pattern(item, "SelectionItem").CurrentIsSelected)
+            yield role, label, (r.left, r.top, r.right, r.bottom), selected, item
+
+    def select_radio(self, item, pid, cancel):
+        pattern = self._pattern(item, "SelectionItem")
+        if (
+            self._radio_role(item.CurrentControlType, item.CurrentNativeWindowHandle) != "radio"
+            or item.CurrentProcessId != pid
+            or item.CurrentNativeWindowHandle != item.CachedNativeWindowHandle
+            or item.CurrentName != item.CachedName
+            or bytes(item.CurrentBoundingRectangle) != bytes(item.CachedBoundingRectangle)
+            or pattern.CurrentIsSelected
+        ):
+            raise RuntimeError("Radio control changed")
+        self._guard(cancel)
+        pattern.Select()
 
     def _address(self, item):
         # Browser documents and hyperlinks may expose their URL through either provider.

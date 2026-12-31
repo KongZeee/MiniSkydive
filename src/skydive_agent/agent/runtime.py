@@ -40,10 +40,13 @@ from ..context.history_store import HistoryStore, frame_retention_from_config, p
 from ..context.memory import SharedKVCacheMemory32K
 from ..llm.client import DualModeLLM, ModelResponseError, UnifiedDualModeLLM
 from ..types import ActionCommand, ActionResult, EngineEvent, ReflectionDecision, ScreenFrame, format_ts
+from .live_intent import clear_goal
 from .prompts import build_system_prompt
 from .quick_canvas import CANVAS_SYSTEM, INK, PALETTE_GRAMMAR, CanvasParser, blank_paper
 from .quick_icons import ICON_SYSTEM, tool_icons
-from .quick_flow import FlowParser, Receipts, direct_plan, eligible, observe_stream, office_kind, repeat_count, rules as flow_rules
+from .quick_flow import (
+    FlowParser, Receipts, direct_plan, eligible, observe_stream, office_kind, repeat_count, rules as flow_rules, safe_control,
+)
 from .quick_observe import blank_content, click_change, loading_transition, same_display, selection_evidence, single_click
 from .quick_palette import COLOR_SYSTEM, find_palette
 from .quick_reply import ScreenAnswer, screen_messages, screen_question
@@ -77,6 +80,21 @@ _NEEDS_EARLIER_VIEWS = re.compile(
 )
 
 
+def _unsupported_live_click(raw: str) -> bool:
+    """Recognize a single invented flow verb. Never turn its argument into a command."""
+    if not raw.startswith("flow ") or len(raw) > 256:
+        return False
+    try:
+        parts = json.loads(raw[5:])
+    except ValueError:
+        return False
+    return bool(
+        isinstance(parts, list) and len(parts) == 2 and parts[0] == "click"
+        and isinstance(parts[1], str) and re.fullmatch(r"[\w -]{2,32}", parts[1])
+        and safe_control(parts[1]) and clear_goal("点击" + parts[1])
+    )
+
+
 class SkyDiveRuntime:
     def __init__(
         self,
@@ -98,6 +116,7 @@ class SkyDiveRuntime:
         self.quick_correction = ""
         self.duplex_control = False
         self.live_fast_action = False
+        self.live_delegated = False
         if history is not None:
             self.history: HistoryStore = history
         elif self.cfg.context.persistent_desktop_memory:
@@ -1325,6 +1344,7 @@ class SkyDiveRuntime:
         live_points = []
         quick_plan = (paused_desktop or live_selection) and suitable(goal)
         flow = Receipts()
+        retry_visual = False
         stale_targets = 0
         foreground_refreshes = 0
         flow_hint = ""
@@ -1363,8 +1383,11 @@ class SkyDiveRuntime:
                     yield m["content"]
 
         standalone = (quick_task or live_candidate) and independent(goal, prior_requests())
-        if live_selection and has_prior_rule(prior_requests()):
-            live_selection = False
+        live_flow = quick_windows and (
+            getattr(self, "live_delegated", False) or (self.live_fast_action and source == "voice")
+        )
+        if (live_selection or live_flow) and has_prior_rule(prior_requests()):
+            live_selection = live_flow = False
         live_count = live_preview.counter(goal) if live_selection else None
         fresh_answer = screen_query and (
             not self.memory.stats()["kept_turns"] or independent_context(goal, prior_requests())
@@ -1618,7 +1641,8 @@ class SkyDiveRuntime:
                         "Check the latest screen. Never replay those selections. "
                         f"Remaining labels in order: {json.dumps(targets[len(evidence):], ensure_ascii=False)}."
                     )
-                focus_selection = (
+                retry_selection = retry_visual and step == 2
+                focus_selection = retry_selection or (
                     step == 1 and len(targets) == 1 and latest_attached is not None
                     and (quick_plan or live_first)
                 )
@@ -1704,7 +1728,7 @@ class SkyDiveRuntime:
                     # Keep the full planner and verifier prompts in memory. Only the
                     # fast request gets the short action grammar.
                     system = FIELD_SYSTEM if field else SELECTION_SYSTEM if focus_selection else QUICK_SYSTEM
-                    if focus_choice:
+                    if focus_choice or retry_selection:
                         system = COLOR_SYSTEM if color_grid else CHOICE_SYSTEM
                         if icon_view:
                             system = ICON_SYSTEM
@@ -2078,7 +2102,7 @@ class SkyDiveRuntime:
                         # Disarm the deadline before dispatching the first command.
                         async with asyncio.timeout(self.cfg.llm.timeout_s if track_wait else None) as deadline:
                             stream = self.llm.stream_fast_action
-                            if quick_task or use_flow or answer_only or (live_first and step == 1):
+                            if quick_task or use_flow or answer_only or retry_selection or (live_first and step == 1):
                                 stream = getattr(self.llm, "stream_quick_action", stream)
                             response = stream(action_messages)
                             if use_flow:
@@ -2277,6 +2301,26 @@ class SkyDiveRuntime:
                 if ephemeral_probe:
                     _commit_ephemeral_user()
                 self.memory.append_assistant(raw_action_text, tag=f"fast_reply_step_{step}")
+
+                # A model can invent a named "click" record. With no input to verify,
+                # replan once from the original goal and a new image. Never supply the
+                # rejected label to the next request or bypass a real tool rejection.
+                if (
+                    live_flow and step == 1 and step < self.cfg.agent.max_steps_per_task
+                    and isinstance(parser, FlowParser) and parser.blocked and not parser.first
+                    and not (parser.records or step_results or local_records or flow.pending or flow.dispatched)
+                    and not (inputs_completed or tools_ran or opening_note or self.quick_correction)
+                    and not (self.dispatch_paused() or had_live_motion or self._live_speech_event.is_set())
+                    and suitable(goal) and not _NEEDS_EARLIER_VIEWS.search(goal)
+                    and _unsupported_live_click("".join(raw_chunks).strip())
+                ):
+                    candidate, fresh = await self._capture_post_action_frame("live_replan", fresh_after=time.time())
+                    if fresh and candidate is not None and same_display(latest_attached, candidate):
+                        retry_visual = True
+                        pending_fast_frame = candidate
+                        pending_fast_summary = "No input sent. Find the first requested option on the latest screen."
+                        all_steps.append({"step": step, "actions": [], "reflection": None})
+                        continue
 
                 if isinstance(parser, FlowParser) and (parser.records or flow.halted):
                     local_done = flow.complete(goal, parser)

@@ -2,6 +2,7 @@
 
 import re
 import unicodedata
+from dataclasses import dataclass
 from itertools import pairwise
 
 _PREFIX = re.compile(
@@ -34,6 +35,139 @@ def clean(text):
 
 def veto(text):
     return bool(_END_STOP.search(clean(text)))
+
+
+_FIELD_PREFIX = re.compile(r"^(?:(?:请|麻烦|帮我|帮忙|给我|在电脑上|操作电脑|用鼠标|在屏幕上|先)[, ]*)+")
+_SEPARATOR = re.compile(r"(?:[,。;、]|然后|接着|最后|并且|并(?=[把将])|再(?=[把将]))+")
+_ASSIGN = re.compile(
+    r"(?:并|再)?(?:把|将)?([\w ]{2,24}?)(?:设置[成为]|设[为成]|调[到为成]|改[成为]|切换到|换成|选[择中]?)"
+    r"[「“]?([\w .+-]{2,28})[」”]?"
+)
+_EXCLUDE = re.compile(
+    r"不|勿|哪|暂|还没|禁止|能否|的话|假如|要是|否则|而是|之外|除外|先问|说说|知道|告诉|"
+    r"建议|请问|例如|比如|考虑|想要|能把|能将|可不|能帮|好么|一下吗|是不是|我想|希望|以后|每次|默认|"
+    r"开放|开启|启用|禁用|停用|停掉|关掉|清除|永久|公开|共享|同步|备份|定位|身份|认证|管理员|另一个|"
+    r"隐身|访问|防护|防火墙|摄像|麦克风|录音|密码|交易|银行卡|金额|扣款|免密|账单|保密|密保|"
+    r"everyone|public|enable|disable|admin|password|security|privacy|\b(?:yes|no|on|off|not)\b",
+    re.IGNORECASE,
+)
+
+
+def assignments(text):
+    """Recognize a whole set of independent field changes, never a useful prefix of a longer request."""
+    if not isinstance(text, str) or not 3 <= len(text) <= 100 or not text.isprintable():
+        return ()
+    text = _FIELD_PREFIX.sub("", clean(text))
+    if _UNSAFE.search(text) or _EXCLUDE.search(text) or _TRAILING.search(text):
+        return ()
+    parts = _SEPARATOR.split(text)
+    if not 1 <= len(parts) <= 4:
+        return ()
+    result = []
+    for part in parts:
+        match = _ASSIGN.fullmatch(part.strip())
+        if not match:
+            return ()
+        field, value = (s.strip() for s in match.groups())
+        if (min(len(field), len(value)) < 2 or field.startswith(("选择", "点击", "打开", "查看"))
+                or re.search(r"并|然后|接着|再把|再将|改成|改为|设为|设置成|设置为|打开|点击|请帮", field + value)):
+            return ()
+        result.append((field, value))
+    return tuple(result) if len({f for f, _ in result}) == len(result) else ()
+
+
+def _option_name(text):
+    return re.sub(r"\s+", "", clean(text)).casefold()
+
+
+def bind_options(text, options, headings=()):
+    """Resolve all values against the current controls. No app, field or value vocabulary."""
+    pairs = assignments(text)
+    if not pairs or not 1 <= len(options) <= 64:
+        return ()
+    found, used = [], set()
+    for field, value in pairs:
+        wanted = _option_name(value)
+        scope, _, field = _option_name(field).rpartition("的")
+        if scope and (len(scope) < 2 or not any(scope in _option_name(s) for s in headings)):
+            return ()
+        field = field.removesuffix("设置")
+        if len(field) < 2 or len(wanted) < 2:
+            return ()
+        matches = []
+        for option in options:
+            group, name = _option_name(option.group), _option_name(option.name)
+            if not group or not name or _UNSAFE.search(group + name) or _EXCLUDE.search(group + name):
+                continue
+            if wanted == name and (group.startswith(field) or group.endswith(field)):
+                matches.append(option)
+        if len(matches) != 1 or matches[0].group in used:
+            return ()
+        used.add(matches[0].group)
+        found.append(matches[0])
+    return tuple(found)
+
+
+def option_plan(text, options, headings=()):
+    """Recover missing ASR punctuation only at a unique, visible option boundary."""
+    if not isinstance(text, str) or not text.isprintable() or len(text) > 100 or not 1 <= len(options) <= 64:
+        return "", ()
+    if result := bind_options(text, options, headings):
+        return text, result
+    text = _FIELD_PREFIX.sub("", clean(text))
+    if _UNSAFE.search(text) or _EXCLUDE.search(text):
+        return "", ()
+    ends = sorted({match.end() for option in options if 2 <= len(option.name) <= 28
+                   for match in re.finditer(re.escape(clean(option.name)), text)})
+    if not ends or len(ends) > 16:
+        return "", ()
+    # Search only complete, uniquely grounded clauses. Never elide unknown words.
+    solutions = []
+
+    def visit(start, chosen):
+        if len(chosen) >= 4 or len(solutions) > 1:
+            return
+        for end in ends:
+            if end <= start:
+                continue
+            part = text[start:end]
+            if len(bind_options(part, options, headings)) != 1:
+                continue
+            parts = (*chosen, part)
+            if end == len(text):
+                goal = ",".join(parts)
+                if matched := bind_options(goal, options, headings):
+                    solutions.append((goal, matched))
+            else:
+                sep = _SEPARATOR.match(text, end)
+                visit(sep.end() if sep else end, parts)
+
+    visit(0, ())
+    return solutions[0] if len(solutions) == 1 else ("", ())
+
+
+@dataclass(frozen=True)
+class VisibleChoice:
+    group: str
+    name: str
+    selected: bool
+
+
+def read_choices(lines, names):
+    """Cross-check a read-only grouping against the independent set of labelled click targets."""
+    result = []
+    groups = {}
+    for line in lines:
+        if not isinstance(line, str) or not (record := re.fullmatch(r"([^|\r\n]{2,40})\|([^|\r\n]{2,40})\|([01])", line)):
+            return ()
+        group, name, state = record.groups()
+        if names.count(name) != 1 or any(c.name == name for c in result) or len(result) >= 64:
+            return ()
+        groups.setdefault(group, []).append(state)
+        result.append(VisibleChoice(group, name, state == "1"))
+    if any(len(states) < 2 or states.count("1") != 1 for states in groups.values()):
+        return ()
+    return tuple(result)
 
 
 def _parts(text):

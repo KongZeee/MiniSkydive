@@ -166,7 +166,7 @@ async def microphone(on_edge=None, listener=None):
             if edge:
                 on_edge(edge)
         if listener is not None:
-            listener.feed(data, rate)
+            listener.feed(data, rate, quiet=detector.quiet if detector.talking else 0)
         pending.extend(data)
         if len(pending) == rate * 2 // 5 * 4:
             frames.put_nowait(bytes(pending))
@@ -255,6 +255,7 @@ class Conversation:
         self.socket = None
         self.fast = fast
         self.listener = None
+        self.option_context = None
 
     def voice(self, edge):
         if edge == "on":
@@ -273,7 +274,7 @@ class Conversation:
             if self.listener:
                 self.listener.finish()
 
-    def accept_local(self, goal):
+    def accept_local(self, goal, *, plan=None):
         """A final local decision consumes this turn, including any late server delegation."""
         if not self.pending_speech or self.speaking or self.ignore:
             return
@@ -283,6 +284,8 @@ class Conversation:
         if self.listener:
             self.listener.reset()
         if goal:
+            if plan is not None:
+                self.emit("options", (goal, plan))
             self.emit("settled", goal)
             self.emit("goal", (max(self.sent - 1, self.first_seq), goal))
         else:
@@ -486,6 +489,7 @@ class LiveCall:
         self.generation = 0
         self.gate = gate
         self.fast = fast
+        self.option_context = None
         self.stream = None
         self.cutting = False
         self.loop = self.job = None
@@ -552,6 +556,7 @@ class LiveCall:
                 with self._lock:
                     self.loop, self.job = asyncio.get_running_loop(), asyncio.current_task()
                     self.stream = Conversation(emit, audible=self.audible, fast=self.fast)
+                    self.stream.option_context = self.option_context
                 if not self.closed.is_set() and self.generation == token:
                     await self.stream.run(self.url)
 

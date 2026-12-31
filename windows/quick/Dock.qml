@@ -95,10 +95,11 @@ Window {
     function openTab(index){panel.openTab(index)}
     function note(txt, partial, ttl, accent) {
         if (!dock.visible || dock.handingOff || !txt || !String(txt).trim().length) return
+        if (reply.visible && (reply.choiceToken || reply.retryId)) return
         lastText=String(txt)
         partialText=!!partial
-        if (reply.visible && (reply.choiceToken || reply.retryId)) return
         if (cfg.route_replies_to_captions!==false) {
+            if (reply.visible) reply.hide()
             annotations.caption(lastText,partialText,ttl,accent)
         } else if (!partialText) {
             reply.showMessage(lastText)
@@ -161,10 +162,10 @@ Window {
             case "queued":dock.queued=Number(v);break
             case "session_started":dock.online=true;break
             case "reset_model":dock.online=false;dock.taskBusy=false;dock.phase="";dock.dismissAnswer();dock.lastText="";reply.hide();break
-            case "started":dock.lastReceipt="";dock.taskBusy=true;dock.phase="";dock.dismissAnswer();reply.hide();break
+            case "started":dock.lastReceipt="";dock.taskBusy=true;dock.phase="";if(dock.partialText)dock.dismissAnswer();reply.hide();break
             case "receipt":dock.lastReceipt=v;break
             case "manual_pause":dock.manualPause=v;break
-            case "pending":dock.pending=v;if(v){reply.hide();dock.dismissAnswer()}break
+            case "pending":dock.pending=v;if(v){reply.hide();if(dock.partialText)dock.dismissAnswer()}break
             case "opening":dock.opening=v;break
             case "restore":if(v && !entry.text.length)entry.text=v;break
             case "task":
@@ -194,11 +195,15 @@ Window {
             case "dismiss_choices":if(reply.choiceToken)reply.hide();break
             case "ink":
                 if(v.shape==="caption")dock.note(v.params.text,false,v.ttl_ms,v.color)
-                else if(v.shape==="clear"){marks.clearAll();annotations.clearAll();if(!reply.choiceToken&&!reply.retryId)reply.hide()}
+                else if(v.shape==="clear"){
+                    if (dock.partialText) dock.dismissAnswer()
+                    marks.clearAll();annotations.retireAll()
+                    if (!reply.choiceToken && !reply.retryId) reply.hide()
+                }
                 else annotations.ink(v)
                 break
             case "answer_delta":dock.note(v,true);break
-            case "clear_overlay":marks.clearAll();annotations.clearAll();break
+            case "clear_overlay":dock.dismissAnswer();marks.clearAll();annotations.clearAll();break
             case "say":case "uipi_warn":dock.note(v);break
             case "status":
                 var label=String(v[0]).toLowerCase()

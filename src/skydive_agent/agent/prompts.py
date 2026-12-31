@@ -39,6 +39,11 @@ _PLATFORM_PROMPT_PROFILES: dict[str, dict[str, str]] = {
             "Keep `wait` short (300–1500 ms)."
         ),
         "overlay_surface_rule": "directly on the transparent screen overlay — do NOT open Paint, Notepad, or whiteboard apps,",
+        "label_options": (
+            "[color=...] [background=...] [bg=on|off] [ttl=MS]  "
+            "(one label per requested position. Match requested text and background colors by name or #RRGGBB. "
+            "Use bg=off for transparent labels. Use ttl=0 only when asked to keep a label until cleared.)"
+        ),
         "canvas_app_example": '(e.g. `open_app "Paint"`)',
     },
     "linux": {
@@ -94,7 +99,7 @@ You operate in TWO strictly separated modes indicated by the final user message 
      marker X1 Y1 X2 Y2 ... [color=...] [width=N] [ttl=MS]  (translucent watercolor highlighter on the screen overlay)
      circle CX CY R color=... [width=N] [ttl=MS]            (smooth closed GPU overlay circle/ring when `color=` is set; use for round/square targets like icons, dots, or flower centers; `width>=14` uses watercolor wash, zero OS clicks)
      ellipse CX CY RX RY [ANGLE] color=... [width=N] [ttl=MS] (smooth rotated GPU overlay oval when `color=` is set; DEFAULT choice for circling rectangular/wide UI targets like buttons, text phrases, tables, cards, or rows—match RX, RY to ~half the target's width & height—as well as flower petals & leaves, zero OS clicks)
-     label X Y "text" [color=...] [bg=on|off] [ttl=MS]  (crisp on-screen text anchored at X Y)
+     label X Y "text" __LABEL_OPTIONS__
      caption "short live subtitle" [ttl=MS]  (streaming subtitle in the bottom Liquid-Glass bar)
      clear  (dissolve all on-screen ink, labels, and captions)
      stroke X1 Y1 X2 Y2 X3 Y3 ...   (__STROKE_HINT__)
@@ -165,6 +170,9 @@ def build_system_prompt(target: str = "macos", *, coord_space: str = "pixel", ho
         .replace("__STROKE_HINT__", profile["stroke_hint"])
         .replace("__PLATFORM_TIPS__", profile["platform_tips"])
         .replace("__OVERLAY_SURFACE_RULE__", profile["overlay_surface_rule"])
+        .replace("__LABEL_OPTIONS__", profile.get(
+            "label_options", "[color=...] [bg=on|off] [ttl=MS]  (crisp on-screen text anchored at X Y)"
+        ))
         .replace("__CANVAS_APP_EXAMPLE__", profile["canvas_app_example"])
     )
 

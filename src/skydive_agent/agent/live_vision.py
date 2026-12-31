@@ -10,9 +10,12 @@ from urllib.parse import urlsplit
 
 from .live_intent import (
     adjustment,
+    assignments,
+    bind_options,
     clear_goal,
     comparison,
     next_target,
+    read_choices,
     requested_steps,
     size_target,
     table_target,
@@ -45,17 +48,35 @@ class LivePreview:
     labels: tuple = ()
     clause: str = ""
     candidate: tuple = ()
+    choices: tuple = ()
+
+    def option_points(self, goal):
+        points = []
+        for option in bind_options(goal, self.choices):
+            if not option.selected:
+                candidates = [(x, y) for x, y, name in self.labels if name == option.name]
+                if len(candidates) != 1 or candidates[0] in points:
+                    return ()
+                points.append(candidates[0])
+        return tuple(points)
 
     def counter(self, goal):
         request = adjustment(goal)
         return CounterReadback(*request) if request else None
 
     def last_selection(self, goal, count):
+        if assignments(goal):
+            return count == len(self.option_points(goal))
         return count == requested_steps(goal) and not adjustment(goal)
 
     def first_click(self, goal, frame):
         if (frame is None or not self.signature or time.monotonic() - self.started > 16
-                or clear_goal(goal) != goal or _signature(frame) != self.signature):
+                or _signature(frame) != self.signature):
+            return None
+        if assignments(goal):
+            points = self.option_points(goal)
+            return points[0] if points else None
+        if clear_goal(goal) != goal:
             return None
         if self.candidate and self.clause and self.clause == comparison(goal):
             return self.candidate
@@ -69,7 +90,13 @@ class LivePreview:
             return None
         if self.signature[:4] != _signature(frame)[:4] or time.monotonic() - self.started > 16:
             return None
-        point = next_target(goal, len(previous), self.labels, frame.width, frame.height)
+        if assignments(goal):
+            points = self.option_points(goal)
+            if len(previous) >= len(points) or points[:len(previous)] != tuple((x, y) for x, y, _ in previous):
+                return None
+            point = points[len(previous)]
+        else:
+            point = next_target(goal, len(previous), self.labels, frame.width, frame.height)
         if not point or any(abs(point[0]-x) < 160 and abs(point[1]-y) < 115 for x, y, _ in previous):
             return None
         for (x, y, _), step in zip(previous, receipts, strict=True):
@@ -178,13 +205,14 @@ class CounterReadback:
 class LiveVision:
     """One connection warmer and at most one replaceable read-only frame per speech turn."""
 
-    def __init__(self, runtime, capture):
+    def __init__(self, runtime, capture, publish=None):
         self.runtime = runtime
         self.capture = capture
+        self.publish = publish
         self.warm = self.preview = None
         self.closed = False
         self.current = self.cached = self.lookup = None
-        self.frame = None
+        self.frame = self.query = None
         self.expiry = None
 
     async def _keep_warm(self):
@@ -237,6 +265,8 @@ class LiveVision:
                     if self.expiry:
                         self.expiry.cancel()
                     self.expiry = asyncio.get_running_loop().call_later(16, self._expire)
+            if self.query and self.current is item:
+                self.partial(item.turn, self.query)
         except Exception:  # noqa: BLE001 - observation failure falls back to ordinary inference
             return
 
@@ -250,31 +280,55 @@ class LiveVision:
     def partial(self, turn, text):
         item = self.current
         if (item is None or turn != item.turn or self.closed or not self.runtime.is_idle
-                or self.frame is None or not local_venus(self.runtime.cfg.llm)
-                or not isinstance(text, str) or len(text) > 100 or comparison(text) != text or not text):
+                or not local_venus(self.runtime.cfg.llm)
+                or not isinstance(text, str) or len(text) > 100 or not text):
             return
-        if self.lookup is not None or not item.labels or size_target(text, item.labels):
+        # A field request describes the same screen-wide grouping for every
+        # clause. Do not send the ASR fragment to the vision service.
+        options = text == "options" and self.publish is not None
+        if not options and comparison(text) != text:
             return
-        self.lookup = asyncio.create_task(self._compare(item, self.frame, text))
+        if self.query == text and self.lookup is not None:
+            return
+        if self.lookup is not None:
+            self.lookup.cancel()
+            self.lookup = None
+        self.query = text
+        if self.frame is None or not item.labels or size_target(text, item.labels):
+            return
+        job = self._options(item, self.frame) if options else self._compare(item, self.frame, text)
+        self.lookup = asyncio.create_task(job)
+
+    async def _options(self, item, frame):
+        try:
+            raw = await asyncio.wait_for(self.runtime.llm.inspect_live_frame(frame, "options"), 4)
+            choices = read_choices(raw.strip().splitlines(), [name for _, _, name in item.labels])
+            if (choices and self.current is item and not self.closed and self.query == "options"
+                    and local_venus(self.runtime.cfg.llm)):
+                item.choices = choices
+                await self.publish(item.turn, raw.strip().splitlines())
+        except Exception:  # noqa: BLE001 - an incomplete read cannot authorize an early selection
+            return
 
     async def _compare(self, item, frame, clause):
         try:
             text = await asyncio.wait_for(self.runtime.llm.inspect_live_frame(frame, clause), 4)
             point = table_target(clause, item.labels, text)
-            if point and self.current is item and not self.closed:
+            if point and self.current is item and not self.closed and self.query == clause:
                 item.clause, item.candidate = clause, point
         except Exception:  # noqa: BLE001 - leave the decision to the normal planner
             return
 
     def take(self, turn, text):
         if (type(turn) is int and self.current and self.current.turn == turn
-                and local_venus(self.runtime.cfg.llm) and clear_goal(text) == text):
+                and local_venus(self.runtime.cfg.llm) and (clear_goal(text) == text or self.current.option_points(text))):
             item, self.current = self.current, None
             self.frame = None
             return item
         return None
 
     def update(self, connected, speaking, observe, *, fast=False, turn=0):
+        self.query = None
         if self.lookup is not None:
             self.lookup.cancel()
             self.lookup = None

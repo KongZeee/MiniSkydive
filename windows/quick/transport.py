@@ -18,6 +18,7 @@ import model_catalog
 import model_profiles
 
 from skydive_agent.actions.windows_executor import list_windows_displays
+from skydive_agent.agent.live_intent import read_choices
 from skydive_agent.agent.live_vision import local_venus
 from skydive_agent.agent.quick_plan import navigation
 from skydive_agent.config import load_config
@@ -206,12 +207,14 @@ class Client(ms.MiniSkydiveWindowsClient):
     @property
     def extra_capabilities(self):
         caps = ("action_wait", "guarded_navigation", "duplex_control", "quick_flow_v1")
-        return (*caps, "quick_launch_ack_v1", "quick_caption_v1", "quick_live_v1") if getattr(self, "owns_backend", False) else caps
+        return (*caps, "quick_launch_ack_v1", "quick_caption_v1", "quick_live_v1",
+                "quick_options_v1") if getattr(self, "owns_backend", False) else caps
 
     flow = None
     llada_active = False
     llada_vision = False
     llada_fast = False
+    live_options = None
     speech_gate = None
     stop_on_takeover = True
     allow_flow = False
@@ -356,6 +359,7 @@ class Client(ms.MiniSkydiveWindowsClient):
         return self.speech_gate is not None and self.speech_gate.blocked
 
     def live_control(self, active):
+        self.live_options = None
         run = self.flow
         if run:
             run.vision.invalidate()
@@ -363,6 +367,15 @@ class Client(ms.MiniSkydiveWindowsClient):
             "active": active, "connected": self.llada_active, "observe": self.llada_vision,
             "fast": self.llada_fast, "turn": self.speech_gate.turn if self.speech_gate else 0,
         }})
+
+    def option_context(self):
+        state = self.live_options
+        gate = self.speech_gate
+        if (state and gate and gate.blocked and state[0] == gate.turn and self.owns_backend
+                and self.llada_active and self.llada_fast and self.allow_flow and not self.stop_flag.is_set()
+                and not (self.control_hold or self.manual_hold or self.typing_task or self.flow)):
+            return state[1]
+        return None
 
     def _input_cancelled(self):
         return self.input_blocked() or flow_desktop.dispatch_cancelled()
@@ -393,6 +406,14 @@ class Client(ms.MiniSkydiveWindowsClient):
 
     def handle_control(self, kind, data):
         """Keep input blocked until this socket confirms the old task is quiescent."""
+        if kind == "quick.options":
+            gate, lines = self.speech_gate, data.get("lines")
+            if (self.owns_backend and gate and gate.blocked and data.get("turn") == gate.turn
+                    and isinstance(lines, list) and len(lines) <= 64
+                    and all(isinstance(line, str) and len(line) <= 90 for line in lines)):
+                choices = read_choices(lines, [line.split("|")[1] for line in lines if line.count("|") == 2])
+                self.live_options = (gate.turn, choices)
+            return True
         if kind == "tts.speak" and self.llada_active:
             self._post_net("json", {"type": "tts.state", "data": {"speaking": False}})
             return True

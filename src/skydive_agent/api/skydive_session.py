@@ -147,6 +147,8 @@ def _ink_payload(
             ny=norm(y, src_h),
             bg=args.get("bg", True),
         )
+        if "background" in args:
+            params["background"] = args["background"]
     else:
         params["points"] = [[_scaled_px(x, w, src_w), _scaled_px(y, h, src_h)] for x, y in args["points"]]
         params["norm_points"] = [[norm(x, src_w), norm(y, src_h)] for x, y in args["points"]]
@@ -196,6 +198,8 @@ def translate_command_to_skydive(
             parts.append(f"width={args['width']:g}")
         if verb == "label":
             parts.append("bg=on" if args.get("bg", True) else "bg=off")
+            if "background" in args:
+                parts.append(f"background={args['background']}")
         if "ttl" in args:
             parts.append(f"ttl={args['ttl']}")
         return " ".join(parts), None
@@ -757,7 +761,7 @@ class SkydiveAppSession:
             fresh_frame_provider=self._capture_fresh_frame,
             pull_after_wait=self._should_pull_after_wait,
         )
-        self._live_vision = LiveVision(self.runtime, self._capture_fresh_frame)
+        self._live_vision = LiveVision(self.runtime, self._capture_fresh_frame, self._publish_options)
         self.runtime.on_event(self._on_runtime_event)
 
     def _now(self) -> float:
@@ -1258,7 +1262,24 @@ class SkydiveAppSession:
         self.runtime.hold_manually(active)
         await self.emit("quick.paused", task_id=self._active_task_id, active=active)
 
-    async def _start_task(self, text: str, *, source: str, local_opened: str = "", live_preview=None) -> None:
+    async def _publish_options(self, turn, lines):
+        """The local speech recognizer needs evidence before it may consume a full delegation."""
+        from ..agent.quick_plan import has_prior_rule
+
+        if (self._quick_speaking and self.runtime.is_idle and not self._active_task_id
+                and self.mode == "drive" and not self.runtime.cfg.agent.dry_run
+                and self.client_state.get("quick_flow") is True and self._live_vision.current
+                and self._live_vision.current.turn == turn and "quick_options_v1" in self.client_capabilities
+                and not has_prior_rule(
+                    msg["content"] for msg in self.runtime.memory.messages(recent_visual_turns=0)
+                    if msg["role"] == "user" and isinstance(msg["content"], str)
+                    and "user request (" in msg["content"].lower()
+                )):
+            await self.emit("quick.options", turn=turn, lines=lines)
+
+    async def _start_task(
+        self, text: str, *, source: str, local_opened: str = "", live_preview=None, live_delegated=False,
+    ) -> None:
         goal = text.strip()
         if not goal:
             return
@@ -1330,6 +1351,7 @@ class SkydiveAppSession:
             await self._ensure_realtime_bridge().submit_text(goal)
             return
         self.runtime.live_fast_action = self.live_on and self.client_state.get("duplex_fast") is True
+        self.runtime.live_delegated = live_delegated
         self.runtime.quick_flow = (
             self.runtime.duplex_control and self.mode == "drive" and not self.runtime.cfg.agent.dry_run
             and self._resolved_target() == "windows" and "quick_flow_v1" in self.client_capabilities
@@ -1846,6 +1868,8 @@ class SkydiveAppSession:
                     self._quick_speaking = speaking
                 self._live_vision.update(d["connected"], speaking, d.get("observe") is True,
                                          fast=d.get("fast") is True, turn=d.get("turn"))
+                if speaking and self._live_vision.current:
+                    await self._publish_options(d.get("turn"), [])
             return
 
         if etype == "quick.preview":
@@ -1894,9 +1918,9 @@ class SkydiveAppSession:
                     and self.runtime.track_action_wait and self._resolved_target() == "windows"
                 ):
                     await self._start_task(text, source="text", local_opened=opened)
-                elif "live_turn" in d and "quick_live_v1" in self.client_capabilities:
-                    preview = self._live_vision.take(d["live_turn"], text)
-                    await self._start_task(text, source="text", live_preview=preview)
+                elif ("live_turn" in d or d.get("live_delegated") is True) and "quick_live_v1" in self.client_capabilities:
+                    preview = self._live_vision.take(d.get("live_turn"), text)
+                    await self._start_task(text, source="text", live_preview=preview, live_delegated=True)
                 else:
                     await self._start_task(text, source="text")
             return

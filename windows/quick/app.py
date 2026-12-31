@@ -42,6 +42,7 @@ from PySide6.QtQuick import QQuickWindow
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 import guarded_ui
+import live_options
 import llada_live
 import local_apps
 import local_start
@@ -72,6 +73,7 @@ class Bridge(QObject):
         self.speech_gate = llada_live.SpeechGate()
         self.llada_owner = False
         self.local_turn = None
+        self.option_plan = None
         self.llada_seq = -1
         self.probing_live = False
         self.live_escape = QTimer(self)
@@ -195,6 +197,8 @@ class Bridge(QObject):
         self.llada_seq = -1
         self.llada_call = llada_live.LiveCall(self.config["llada_url"], self.config["llada_playback"], self.incoming,
                                               self.speech_gate, fast=fast)
+        if fast and self.client:
+            self.llada_call.option_context = self.client.option_context
         self.changed.emit("llada_state", "connecting")
         if sys.platform == "win32":
             self.live_escape.start()
@@ -211,6 +215,7 @@ class Bridge(QObject):
         if call:
             self.llada_owner = False
             self.local_turn = None
+            self.option_plan = None
             call.cancel()
             if self.speech_gate.blocked and not stopping and not self.closed:
                 self.interrupt()
@@ -240,6 +245,7 @@ class Bridge(QObject):
             self.changed.emit("llada_state", value)
         elif kind == "onset":
             self.local_turn = None
+            self.option_plan = None
             if self.client and self.session:
                 self.client.live_control(True)
             self.changed.emit("speech_hold", True)
@@ -247,6 +253,8 @@ class Bridge(QObject):
         elif kind == "preview":
             if self.client and self.session and self.client.llada_fast and self.speech_gate.blocked:
                 self.client._post_net("json", {"type": "quick.preview", "data": {"turn": turn, "text": value}})
+        elif kind == "options":
+            self.option_plan = (turn, *value)
         elif kind == "settled":
             self.local_turn = (turn, value)
         elif kind == "conversation":
@@ -274,7 +282,19 @@ class Bridge(QObject):
             if seq <= self.llada_seq:
                 return
             self.llada_seq = seq
-            self.dispatch(goal, delegated=True)
+            plan, self.option_plan = self.option_plan, None
+            if plan and plan[:2] == (turn, goal):
+                self.local_turn = None
+                if (not TEST and self.client and self.client.option_context() is not None and not self.request_started
+                        and not self.pending and not self.local_job and not self.opening and self.draining is None
+                        and not any(row["state"] == "active" for row in self.tasks)):
+                    self.llada_owner = True
+                    self.open_local(goal, options=plan[2])
+                else:
+                    self.changed.emit("say", "任务状态已变化，未执行选择。" if self.config["zh"]
+                                      else "Task changed. No selection made.")
+            else:
+                self.dispatch(goal, delegated=True)
             self.release_speech(turn)
 
     @Slot(str, str, str, str, bool, result=str)
@@ -555,7 +575,8 @@ class Bridge(QObject):
         self.pending_choices = None
         return self.open_local(self.tasks[0]["title"], selections=options.plans[index], previous=key)
 
-    def open_local(self, text, command=None, plan=None, other=None, route=None, selections=None, previous=None):
+    def open_local(self, text, command=None, plan=None, other=None, route=None, selections=None, previous=None,
+                   options=None):
         started = time.perf_counter_ns()
         dock = int(self.windows["dock"].winId()) if selections else None
         key = previous or f"local/{started}"
@@ -576,7 +597,9 @@ class Bridge(QObject):
             output = ""
             recent = None
             try:
-                if isinstance(selections, local_start.Opening):
+                if options:
+                    result, output = live_options.apply(*options, cancel)
+                elif isinstance(selections, local_start.Opening):
                     selections.stop_on_takeover = stop_on_takeover
                     result, output = selections.select(dock, cancel, progress, zh)
                 elif selections:
@@ -591,12 +614,12 @@ class Bridge(QObject):
                     result, output = local_tasks.run(plan, cancel, progress, zh)
                 else:
                     result = local_apps.run(command, cancel)
-                if result == "done" and not (route or selections) and not cancel.is_set():
+                if result == "done" and not (route or selections or options) and not cancel.is_set():
                     app = other.app if other else (plan[-1].command if plan else command)[0]
                     recent = local_apps.remember(app)
             except Exception as exc:
                 log.warning("Local app command: %s", type(exc).__name__)
-                result = "unverified" if plan or route or selections else "error"
+                result = "unverified" if plan or route or selections or options else "error"
             elapsed = round((time.perf_counter_ns() - started) / 1e6)
             if not self.closed:
                 self.incoming.emit("local_result", (key, result, elapsed, output, recent))
@@ -708,6 +731,8 @@ class Bridge(QObject):
             self.client.tts_player.stop()
             started = self.request_started or time.monotonic()
             data = {"text": text}
+            if self.llada_call and self.llada_owner:
+                data["live_delegated"] = True
             if self.llada_call and self.local_turn == (self.speech_gate.turn, text):
                 data["live_turn"] = self.speech_gate.turn
                 self.local_turn = None
@@ -972,9 +997,17 @@ class Bridge(QObject):
             self.position_overlay(data)
         elif kind == "ink":
             data = dict(data)
-            data["color"] = transport.ms._resolve_hex_color(
-                data.get("color"), "#ffb23b" if data.get("shape") == "marker" else "#ff625e"
-            )
+            shape = data.get("shape")
+            if shape in ("label", "caption"):
+                data["color"] = ink_text_color(data.get("color"), "#000000")
+                if shape == "label":
+                    params = dict(data.get("params") or {})
+                    params["background"] = ink_text_color(params.get("background"), "#ffffff")
+                    data["params"] = params
+            else:
+                data["color"] = transport.ms._resolve_hex_color(
+                    data.get("color"), "#ffb23b" if shape == "marker" else "#ff625e"
+                )
         self.changed.emit(kind, data)
 
     @Slot(int, str, str, str, str)
@@ -1129,6 +1162,17 @@ class Bridge(QObject):
         self.fx.close()
         if self.client:
             self.client.close()
+
+
+def ink_text_color(value, default):
+    """Resolve ink text colors independently of the pen and marker palette."""
+    from PySide6.QtGui import QColor
+
+    colors = {"white": "#ffffff", "black": "#000000", "cyan": "#3bb5de", "yellow": "#f6d305",
+              "peach": "#ffdab9", "cream": "#fffdd0"}
+    name = str(value or "").strip().lower()
+    color = QColor(colors.get(name) or transport.ms._resolve_hex_color(name, name))
+    return color.name() if color.isValid() else default
 
 
 def measure(app, bridge):
