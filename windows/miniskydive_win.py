@@ -2082,6 +2082,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
         frames: _FramePublisher, frame_seq: int | str | None,
     ) -> tuple[bool, str | None]:
         frame = frames.latest
+        ripple = None
         if parsed.verb in ("move", "click", "double_click", "right_click", "drag", "scroll", "mouse_down", "mouse_up"):
             frame = frames.lookup(frame_seq)
             if frame is None or frame.display_bounds is None or frame.width <= 0 or frame.height <= 0:
@@ -2099,9 +2100,11 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                 self.ui_queue.put(("display_bounds", bounds))
                 self.ui_queue.put(("cursor", (rx, ry, parsed.verb)))
                 if parsed.verb in ("click", "double_click", "right_click", "drag"):
-                    self.ui_queue.put(("ripple", (rx, ry)))
+                    ripple = (rx, ry)
 
         result = await self.executor.execute(parsed, frame)
+        if result.ok and ripple is not None:
+            self.ui_queue.put(("ripple", ripple))
         if not result.ok and result.error and "Windows UIPI" in str(result.error):
             self.ui_queue.put(("uipi_warn", tr(resolve_language(self.ui_language_pref), "msg_uipi_toast")))
         return result.ok, result.error

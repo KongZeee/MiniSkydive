@@ -1989,6 +1989,10 @@ class SkyDiveRuntime:
                             await self.wait_for_dispatch()
                             origin = latest_attached if use_flow and latest_attached is not None else self._latest_frame
                             res = await self.executor.execute(cmd, origin)
+                        if not res.ok and res.error == "named_target_mismatch":
+                            nav_outcome = res.error
+                            await self._emit("action.result", step=step, **res.to_dict())
+                            return
                         if self.quick_flow and not res.ok and (
                             res.error in (
                                 "desktop_taken_over", "visual_target_changed", "foreground_changed",
@@ -2212,7 +2216,7 @@ class SkyDiveRuntime:
                 if suggested and (len(step_results) != 1 or not step_results[0].ok or step_results[0].error):
                     # The verifier cannot turn a rejected input into a successful selection.
                     all_steps.append({"step": step, "actions": [r.to_dict() for r in step_results], "reflection": None})
-                    final_status = "unverified"
+                    final_status = "waiting_user" if nav_outcome == "named_target_mismatch" else "unverified"
                     break
                 if nav_outcome == "foreground_changed" or (
                     nav_outcome == "visual_target_changed" and stale_targets < 2 and not step_results
@@ -2243,7 +2247,7 @@ class SkyDiveRuntime:
                     self.memory.append_assistant(raw_action_text, tag=f"fast_interrupted_step_{step}")
                     final_status = (
                         "taken_over" if nav_outcome == "desktop_taken_over"
-                        else "waiting_user" if nav_outcome == "visual_target_changed" and not inputs_completed
+                        else "waiting_user" if nav_outcome in ("visual_target_changed", "named_target_mismatch") and not inputs_completed
                         else "unverified"
                     )
                     all_steps.append({"step": step, "actions": [r.to_dict() for r in step_results], "reflection": None})

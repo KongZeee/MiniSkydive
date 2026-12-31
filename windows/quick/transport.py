@@ -16,6 +16,7 @@ import llada_live
 import miniskydive_win as ms
 import model_catalog
 import model_profiles
+import named_click
 
 from skydive_agent.actions.windows_executor import list_windows_displays
 from skydive_agent.agent.live_intent import read_choices
@@ -219,6 +220,7 @@ class Client(ms.MiniSkydiveWindowsClient):
     stop_on_takeover = True
     allow_flow = False
     allow_direct = False
+    named_request = None
     typing_task = None
     manual_hold = False
     visual_publisher = None
@@ -246,6 +248,7 @@ class Client(ms.MiniSkydiveWindowsClient):
         # does not need the legacy executor's unconditional post-launch sleep.
         self.executor = ms.WindowsExecutor(coord_space="pixel", display_target="auto", app_open_wait_ms=0)
         self.executor.input_cancelled = self._input_cancelled
+        self.executor.click_guard = self._check_named_click
         self.options(preferences())
         self.proc = None
         self.runner = None
@@ -380,6 +383,12 @@ class Client(ms.MiniSkydiveWindowsClient):
     def _input_cancelled(self):
         return self.input_blocked() or flow_desktop.dispatch_cancelled()
 
+    def _check_named_click(self, verb, x, y):
+        current = self.named_request
+        return current is None or (
+            named_click.guard_model(current[1], verb, x, y) and self.named_request is current
+        )
+
     def _veto(self, run):
         # No input has been sent. An interjection during a capture or handoff
         # invalidates just that observation, not the user's desktop ownership.
@@ -418,6 +427,7 @@ class Client(ms.MiniSkydiveWindowsClient):
             self._post_net("json", {"type": "tts.state", "data": {"speaking": False}})
             return True
         if kind == "session.created":
+            self.named_request = None
             self.voice_hold = self.control_hold = False
             self._end_flow()
             self._post_net("json", {"type": "client.state", "data": {
@@ -467,6 +477,11 @@ class Client(ms.MiniSkydiveWindowsClient):
             return True
         if kind == "task.updated":
             tid = data.get("task_id")
+            if data.get("state") == "active" and data.get("title"):
+                target = named_click.parse(data["title"])
+                self.named_request = (tid, target) if target else None
+            elif self.named_request and self.named_request[0] == tid and data.get("state") != "active":
+                self.named_request = None
             if (self.allow_flow and self.owns_backend and data.get("quick_flow") and data.get("state") == "active"
                     and (self.flow is None or self.flow.task_id != tid)):
                 self._end_flow()
@@ -544,6 +559,11 @@ class Client(ms.MiniSkydiveWindowsClient):
         run = self.flow
         if self.input_blocked():
             return self._veto(run) if run else (False, "superseded")
+        if self.named_request and (
+            parsed.verb in ("double_click", "right_click", "drag", "mouse_down", "stroke", "circle", "ellipse")
+            or (parsed.verb == "click" and parsed.args.get("button", "left") != "left")
+        ):
+            return False, "named_target_mismatch"
         if run and parsed.verb in (
             "click", "double_click", "right_click", "move", "drag", "mouse_down", "scroll",
             "type", "hotkey", "press", "nav",
@@ -624,6 +644,8 @@ class Client(ms.MiniSkydiveWindowsClient):
             with run.injecting(destination, launcher_point=point if expected or shell else None):
                 commits = getattr(self.executor, "input_commits", None)
                 result = await super()._execute_frame_action(parsed, target, frames, frame_seq)
+                if result[1] == "named_target_mismatch":
+                    return result
                 if run.revoked:
                     return False, "desktop_taken_over"
                 if run.dispatch_changed:

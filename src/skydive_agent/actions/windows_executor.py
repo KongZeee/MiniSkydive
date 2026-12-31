@@ -1129,6 +1129,9 @@ class WindowsExecutor:
         self.coord_space = coord_space
         self.display_target = display_target
         self.input_cancelled: Callable[[], bool] | None = None
+        # Optional local UIA hit test. A hover can replace/move a button
+        # between the pointer move and the actual press.
+        self.click_guard: Callable[[str, int, int], bool] | None = None
         self.input_commits = 0
 
     def _check_input(self, cancelled: threading.Event | None = None) -> None:
@@ -1270,12 +1273,18 @@ class WindowsExecutor:
                 down_f, up_f = MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP
             else:
                 down_f, up_f = MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP
-            self._check_input(cancelled)
-            self._send_inputs([self._mouse_input(down_f), self._mouse_input(up_f)])
-            if verb == "double_click":
-                time.sleep(0.035)
+
+            def press():
+                self._check_input(cancelled)
+                if self.click_guard is not None and not self.click_guard(verb, px, py):
+                    raise RuntimeError("named_target_mismatch")
                 self._check_input(cancelled)
                 self._send_inputs([self._mouse_input(down_f), self._mouse_input(up_f)])
+
+            press()
+            if verb == "double_click":
+                time.sleep(0.035)
+                press()
             return
 
         if verb == "mouse_down":

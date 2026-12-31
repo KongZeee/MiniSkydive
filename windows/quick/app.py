@@ -49,6 +49,7 @@ import local_start
 import local_tasks
 import local_web
 import model_catalog
+import named_click
 import task_status
 import transport
 from glass import Glass, RimProvider
@@ -576,9 +577,11 @@ class Bridge(QObject):
         return self.open_local(self.tasks[0]["title"], selections=options.plans[index], previous=key)
 
     def open_local(self, text, command=None, plan=None, other=None, route=None, selections=None, previous=None,
-                   options=None):
+                   options=None, named=None):
         started = time.perf_counter_ns()
-        dock = int(self.windows["dock"].winId()) if selections else None
+        dock = int(self.windows["dock"].winId()) if selections or named else None
+        prior = self.prior_window
+        display = self.config.get("display_target", "auto")
         key = previous or f"local/{started}"
         cancel = llada_live.LocalStop(self.speech_gate)
         self.local_job = (key, cancel)
@@ -593,11 +596,19 @@ class Bridge(QObject):
             if not cancel.is_set():
                 self.incoming.emit("local_progress", (key, phase))
 
+        def clicked(bounds, x, y):
+            if not cancel.is_set():
+                self.incoming.emit("local_click", (key, bounds, x, y))
+
         def execute():
             output = ""
             recent = None
             try:
-                if options:
+                if named:
+                    result = named_click.run(named, dock, prior, display, cancel, clicked, stop_on_takeover)
+                    if result == "named_defer":
+                        output = text
+                elif options:
                     result, output = live_options.apply(*options, cancel)
                 elif isinstance(selections, local_start.Opening):
                     selections.stop_on_takeover = stop_on_takeover
@@ -614,12 +625,12 @@ class Bridge(QObject):
                     result, output = local_tasks.run(plan, cancel, progress, zh)
                 else:
                     result = local_apps.run(command, cancel)
-                if result == "done" and not (route or selections or options) and not cancel.is_set():
+                if result == "done" and not (route or selections or options or named) and not cancel.is_set():
                     app = other.app if other else (plan[-1].command if plan else command)[0]
                     recent = local_apps.remember(app)
             except Exception as exc:
                 log.warning("Local app command: %s", type(exc).__name__)
-                result = "unverified" if plan or route or selections or options else "error"
+                result = "named_changed" if named else ("unverified" if plan or route or selections or options else "error")
             elapsed = round((time.perf_counter_ns() - started) / 1e6)
             if not self.closed:
                 self.incoming.emit("local_result", (key, result, elapsed, output, recent))
@@ -633,6 +644,15 @@ class Bridge(QObject):
         self.local_job = None
         self.recent_window = recent
         zh = self.config["zh"]
+        if result == "named_defer":
+            # No matching native target and no input was attempted. A normal
+            # page or application request can still go to the visual planner.
+            self.tasks = [t for t in self.tasks if t["id"] != key]
+            self.changed.emit("history", self.tasks)
+            self.changed.emit("withdrawn", True)
+            if not self.request("text", output, skip_named=True):
+                self.changed.emit("restore", output)
+            return
         if result == "choose":
             token = str(time.perf_counter_ns())
             self.pending_choices = (token, key, time.monotonic() + 30, output)
@@ -647,6 +667,10 @@ class Bridge(QObject):
                 self.process("say", output)
             return
         messages = {
+            "named_ambiguous": ("找到多个同名目标，未点击。请指定任务栏、开始菜单或收藏栏。",
+                                "Several matches. Specify the taskbar, Start menu or bookmarks bar."),
+            "named_missing": ("指定位置没有可核对的同名目标，未点击。", "No matching item at that location. Nothing clicked."),
+            "named_changed": ("无法核对目标名称或位置，未继续点击。", "Could not verify the item or its position. Stopped."),
             "browser_missing": ("未识别默认浏览器，请指定浏览器名称。", "Default browser not recognized. Specify a browser."),
             "no_main": ("未找到唯一的微信主窗口，未新开微信或切换到登录窗。", "No unique WeChat main window. Nothing was opened."),
             "missing": ("未找到对应的应用，请检查开始菜单。", "No matching app in the Start menu."),
@@ -662,7 +686,7 @@ class Bridge(QObject):
         self.process("task", dict(rowkey=key, state="stopped", note=note))
         self.process("say", note)
 
-    def request(self, kind, text):
+    def request(self, kind, text, *, skip_named=False):
         if TEST:
             self.changed.emit("say", "预览模式 · 已停用桌面操作")
             return False
@@ -671,6 +695,15 @@ class Bridge(QObject):
         self.discard_choices()
         recent, self.recent_window = self.recent_window, None
         opening = None
+        if (
+            kind == "text" and not skip_named and not self.request_started and not self.hidden
+            and (not self.live or self.llada_call) and not (self.client and self.client.live_on)
+            and self.config.get("device_target") == "windows"
+            and all(self.config.get(k) is True for k in ("local_app_commands", "local_workflows", "guarded_navigation"))
+            and not any(row["state"] == "active" for row in self.tasks)
+            and (named := named_click.parse(text))
+        ):
+            return self.open_local(text, named=named)
         if (
             kind == "text"
             and not self.hidden and not self.live
@@ -885,6 +918,13 @@ class Bridge(QObject):
             if not self.hidden:
                 self.changed.emit("say", "没听清，操作已停止。请再说一次。" if self.config["zh"]
                                   else "I couldn't hear that. Stopped. Please repeat.")
+            return
+        if kind == "local_click":
+            key, bounds, x, y = data
+            if self.local_job and self.local_job[0] == key and not self.hidden:
+                self.position_overlay(bounds)
+                self.changed.emit("cursor", [x, y, "click"])
+                self.changed.emit("ripple", [x, y])
             return
         if kind == "local_progress":
             if self.local_job and self.local_job[0] == data[0]:
