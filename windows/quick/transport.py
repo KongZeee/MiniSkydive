@@ -221,6 +221,7 @@ class Client(ms.MiniSkydiveWindowsClient):
     allow_flow = False
     allow_direct = False
     named_request = None
+    recent_actions = None
     typing_task = None
     manual_hold = False
     visual_publisher = None
@@ -401,6 +402,10 @@ class Client(ms.MiniSkydiveWindowsClient):
         return False, "desktop_taken_over"
 
     def _post_net(self, kind, payload):
+        if kind == "json" and payload.get("type") in ("input.text.append", "live.start") and self.recent_actions:
+            # Piggyback on the next real request. No extra model turn, capture or replay.
+            if context := self.recent_actions.snapshot():
+                payload = {**payload, "data": {**payload.get("data", {}), "local_context": context}}
         if kind == "json" and payload.get("type") == "input.text.append":
             if self.control_hold:
                 return False

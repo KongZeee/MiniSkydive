@@ -458,7 +458,7 @@ class RealtimeSessionBridge:
             }
         )
 
-    async def submit_text(self, text: str) -> bool:
+    async def submit_text(self, text: str, *, local_context: str = "") -> bool:
         goal = text.strip()
         if not goal:
             return False
@@ -479,6 +479,10 @@ class RealtimeSessionBridge:
         await self._open_task(goal)
         await self._set_label("Working", "Action")
 
+        prompt = f"User request: {goal}\n"
+        if local_context:
+            prompt += local_context + "\n"
+        prompt += "Emit executable action line(s) now."
         frame = self._get_latest_frame()
         if self.provider == "openai_realtime":
             self._last_openai_goal = goal
@@ -488,7 +492,7 @@ class RealtimeSessionBridge:
                 content_parts.append({"type": "input_image", "image_url": f"data:image/jpeg;base64,{b64}"})
                 self._frame_dirty_for_openai = False
                 self._last_openai_frame_seq = frame.seq
-            content_parts.append({"type": "input_text", "text": f"User request: {goal}\nEmit executable action line(s) now."})
+            content_parts.append({"type": "input_text", "text": prompt})
             await self._ws_send(
                 {
                     "type": "conversation.item.create",
@@ -504,7 +508,7 @@ class RealtimeSessionBridge:
             b64 = base64.b64encode(frame.jpeg_bytes).decode("ascii")
             parts.append({"inlineData": {"mimeType": "image/jpeg", "data": b64}})
             self._last_video_sent_at = time.monotonic()
-        parts.append({"text": f"User request: {goal}\nEmit executable action line(s) now."})
+        parts.append({"text": prompt})
         await self._ws_send(
             {
                 "clientContent": {

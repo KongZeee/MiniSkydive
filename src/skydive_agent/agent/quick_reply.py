@@ -38,6 +38,33 @@ def screen_question(goal: str) -> bool:
     return bool(len(goal) <= 256 and _SCREEN.search(goal) and _QUESTION.search(goal) and not _MIXED.search(goal))
 
 
+def local_question(goal: str) -> bool:
+    """A question about recent actions only. Mixed requests still need the normal planner."""
+    if not goal.isprintable() or len(goal) > 128 or re.search(
+        r"然后|继续|接着|再|顺便|现在|当前|屏幕|界面|截图|比较|对比|请帮我|帮我(?:打开|点|发|查|搜|切换)|"
+        r"把它|把他|并且|如果|[;；]|\b(?:then|again|next|now|screen|compare|also|please open)\b",
+        goal, re.IGNORECASE,
+    ):
+        return False
+    return bool(
+        re.search(r"刚才|刚刚|刚[才做打点切让]|上次|上一步|上一条|之前|方才|\b(?:just|previous|last|earlier)\b",
+                  goal, re.IGNORECASE)
+        and re.search(r"什么|哪[个些一]|做了啥|干了啥|成功了吗|完成了吗|有没有成功|是否成功|"
+                      r"\b(?:what|which|did (?:it|you)|was it)\b", goal, re.IGNORECASE)
+    )
+
+
+def local_messages(goal):
+    return [
+        {"role": "system", "content": (
+            "Answer the question using only the recent local activity provided with it. "
+            "Reply briefly in the user's language, in plain text. No tools, commands or new actions. "
+            "Report only what was verified at that time. Say when the result is unknown."
+        )},
+        {"role": "user", "content": [{"type": "text", "text": goal}]},
+    ]
+
+
 def screen_messages(goal, frame):
     return [
         {"role": "system", "content": _INSTRUCTIONS},

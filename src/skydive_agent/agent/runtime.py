@@ -49,7 +49,7 @@ from .quick_flow import (
 )
 from .quick_observe import blank_content, click_change, loading_transition, same_display, selection_evidence, single_click
 from .quick_palette import COLOR_SYSTEM, find_palette
-from .quick_reply import ScreenAnswer, screen_messages, screen_question
+from .quick_reply import ScreenAnswer, local_messages, local_question, screen_messages, screen_question
 from .quick_plan import (
     CHOICE_SYSTEM, FIELD_SYSTEM, QUICK_SYSTEM, SELECTION_SYSTEM, QuickParser, compact_messages,
     canvas_task, empty_content_goal, has_prior_rule, independent, independent_context, intention_only, literal_field, requested_tool,
@@ -712,6 +712,7 @@ class SkyDiveRuntime:
         source: str = "text",
         wait: bool = True,
         local_opened: str = "",
+        local_context: str = "",
         live_preview=None,
     ) -> dict[str, Any]:
         goal = text.strip()
@@ -740,6 +741,8 @@ class SkyDiveRuntime:
         self.history.log_user_input(goal, source=source)
         await self._emit("input.accepted", source=source, text=goal)
         extra = {"live_preview": live_preview} if live_preview is not None else {}
+        if local_context:
+            extra["local_context"] = local_context
         self._active_task = asyncio.create_task(self._run_goal(goal, source=source, local_opened=local_opened, **extra))
         if wait:
             return await self._active_task
@@ -1205,6 +1208,7 @@ class SkyDiveRuntime:
         change_ratio: float = 0.0,
         early_partial: bool = False,
         local_opened: str = "",
+        local_context: str = "",
         live_preview=None,
     ) -> dict[str, Any]:
         # Short utterances often reach final ASR without an intermediate partial.
@@ -1297,6 +1301,10 @@ class SkyDiveRuntime:
                 "Skip that opening step. Inspect the current screen and complete the remaining request.\n"
             )
         any_gui_executed_in_task = bool(opening_note)
+        # A previous local command is history, never a step of this task.
+        # Keep it out of the executable goal, action counts, retry state and disk logs.
+        local_note = "\n" + local_context if local_context and not instant_clear else ""
+        recall_local = bool(local_note and not opening_note and local_question(goal))
         any_overlay_executed_in_task = False
         active_plan = ""
         recalled_history = ""
@@ -1676,8 +1684,8 @@ class SkyDiveRuntime:
                     and not field and not targets and not flow.halted and not flow.artifact and not from_reflect
                     and (step == 1 or quick_plan or flow.confirmed)
                 )
-                local_records = direct if step == 1 and use_flow else []
-                answer_only = fresh_answer and step == 1 and use_flow
+                local_records = direct if step == 1 and use_flow and not recall_local else []
+                answer_only = step == 1 and (recall_local or (fresh_answer and use_flow))
                 if quick_windows and not local_records and not self._server_len_checked:
                     # Local UIA plans need no server. Start discovery with the first real
                     # model turn, retaining the context bound before building a long prompt.
@@ -1689,6 +1697,7 @@ class SkyDiveRuntime:
                             await self._check_model_limit()
                 post_action_stale_note = ""
                 ephemeral_probe = step == 1 and (proactive_watch or early_partial)
+                rebuilt_prompt = False
 
                 def _commit_ephemeral_user() -> None:
                     if self.memory.append_user(
@@ -1703,7 +1712,7 @@ class SkyDiveRuntime:
                     )
                 else:
                     evicted_fast = self.memory.append_user(
-                        fast_user_text,
+                        fast_user_text + (local_note if step == 1 else ""),
                         frame=attach_frame,
                         extra_frames=attach_extra_frames or None,
                         tag="initial_fast_action" if pin_turn else f"fast_prompt_step_{step}",
@@ -1713,12 +1722,15 @@ class SkyDiveRuntime:
                         st = self.memory.stats()
                         self.history.log_eviction(st["evicted_turns"], st["kept_turns"], st["estimated_tokens"])
                     action_messages = None
-                    if answer_only:
+                    if answer_only and recall_local:
+                        action_messages = local_messages(goal)
+                    elif answer_only:
                         action_messages = screen_messages(goal, latest_attached)
                     elif canvas_mode:
                         action_messages = compact_messages(fast_user_text, latest_attached, [])
                     elif (compact_task and quick_plan or focus_selection) and latest_attached is not None:
                         action_messages = compact_messages(fast_user_text, latest_attached, all_steps)
+                    rebuilt_prompt = action_messages is not None
                     if action_messages is None:
                         canvas_mode = False
                         visual_limit = 1 if live_first and step == 1 and latest_attached is not None else recent_visual_turns
@@ -1738,6 +1750,7 @@ class SkyDiveRuntime:
                     if step == 1 and latest_attached is not None and not canvas_mode:
                         parts = action_messages[-1]["content"]
                         if isinstance(parts, list) and parts and parts[0].get("type") == "text":
+                            rebuilt_prompt = True
                             parts[0]["text"] = (
                                 f"Current request: {goal}\n"
                                 f"{opening_note}"
@@ -1745,6 +1758,10 @@ class SkyDiveRuntime:
                             )
                             if icon_view:
                                 parts.append({"type": "image_url", "image_url": {"url": icon_view.data_url()}})
+                if rebuilt_prompt and local_note:
+                    # Short prompts rebuild the user turn from scratch, omitting session memory.
+                    parts = action_messages[-1]["content"]
+                    parts[0]["text"] += local_note
                 if self.quick_correction and self.duplex_control and step == 1 and not (early_partial or proactive_watch):
                     # Compact prompts replace the first text part. Add the referent afterwards
                     # and keep it out of long-lived memory and subsequent unrelated tasks.

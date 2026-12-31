@@ -45,6 +45,7 @@ import guarded_ui
 import live_options
 import llada_live
 import local_apps
+import local_receipts
 import local_start
 import local_tasks
 import local_web
@@ -88,6 +89,7 @@ class Bridge(QObject):
         self.draining = None
         self.replacement = None
         self.recent_window = None
+        self.recent_actions = local_receipts.RecentActions()
         self.pending_choices = None
         self.hidden = False
         self.tray = None
@@ -579,6 +581,7 @@ class Bridge(QObject):
     def open_local(self, text, command=None, plan=None, other=None, route=None, selections=None, previous=None,
                    options=None, named=None):
         started = time.perf_counter_ns()
+        description = local_receipts.describe(command, plan, other, route, selections, options, named)
         dock = int(self.windows["dock"].winId()) if selections or named else None
         prior = self.prior_window
         display = self.config.get("display_target", "auto")
@@ -633,14 +636,17 @@ class Bridge(QObject):
                 result = "named_changed" if named else ("unverified" if plan or route or selections or options else "error")
             elapsed = round((time.perf_counter_ns() - started) / 1e6)
             if not self.closed:
-                self.incoming.emit("local_result", (key, result, elapsed, output, recent))
+                self.incoming.emit("local_result", (key, result, elapsed, output, recent, description))
 
         threading.Thread(target=execute, name="Quick app command", daemon=True).start()
         return True
 
-    def local_result(self, key, result, elapsed, output="", recent=None):
+    def local_result(self, key, result, elapsed, output="", recent=None, description=None):
         if not self.local_job or self.local_job[0] != key:
             return
+        if (not self.local_job[1].is_set() and self.config.get("device_target") == "windows"
+                and self.config.get("local_app_commands")):
+            self.recent_actions.record(description, result)
         self.local_job = None
         self.recent_window = recent
         zh = self.config["zh"]
@@ -743,6 +749,7 @@ class Bridge(QObject):
             self.client = transport.Client(self.incoming)
             self.client.llada_active = bool(self.llada_call)
             self.client.speech_gate = self.speech_gate
+        self.client.recent_actions = self.recent_actions
         if "dock" in self.windows:
             self.client.dock_hwnd = int(self.windows["dock"].winId())
             self.client.prior_window = self.prior_window
@@ -995,6 +1002,9 @@ class Bridge(QObject):
             row = next((t for t in self.tasks if t["id"] == key), None)
             if not row:
                 self.consume_retry()
+                if data.get("state") == "active" and not key.startswith("local/"):
+                    # A task was accepted. Merely queueing it could still lose a turn to an interruption.
+                    self.recent_actions.clear()
                 row = dict(id=key, title="", time=time.strftime("%H:%M"), notes=[], state="active")
                 if not key.startswith("local/"):
                     row["startedAt"] = self.request_started or time.monotonic()
@@ -1084,6 +1094,8 @@ class Bridge(QObject):
 
     def disconnect_model(self):
         """Start the next provider with fresh session context. Never block rendering on shutdown."""
+        self.recent_actions.clear()
+        self.recent_window = None
         self.clear_queue()
         old, self.client = self.client, None
         if old:
@@ -1122,6 +1134,9 @@ class Bridge(QObject):
                 self.config["zh"] = transport.ms.resolve_language(self.config["ui_language"]) == "zh-CN"
             else:
                 self.config = transport.save_options(record)
+            if self.config.get("device_target") != "windows" or not self.config.get("local_app_commands"):
+                self.recent_actions.clear()
+                self.recent_window = None
             if switching:
                 self.disconnect_model()
             elif self.client:

@@ -706,7 +706,7 @@ Window {
                     Toggle{id:quickPlan;visible:!device.selected;text:panel.t("加速指令和连续导航","Speed up actions and navigation")}
                     Foot{visible:quickPlan.visible && quickPlan.checked;text:panel.t("模型输出完整动作后立即执行，逐项核对。打字或说话可暂缓下一步，直接发新指令会切换任务。","Complete streamed actions run as they arrive, with individual checks. Start typing or speaking to hold the next action. Submit a new command to switch tasks.")}
                     Toggle{id:localApps;visible:!device.selected;text:panel.t("在本机打开或切换常用应用","Open or switch supported apps locally")}
-                    Foot{visible:localApps.checked && !device.selected;text:panel.t("语音暂停时，输入「打开微信」等单条指令可直接执行，无需模型。","When voice is paused, typed commands like “Open Calculator” run without a model.")}
+                    Foot{visible:localApps.checked && !device.selected;text:panel.t("「打开微信」等指令在本机执行。下次请求桌面模型时会附上两分钟内最多四条操作摘要，包含应用名或点名的按钮和执行状态。","Commands like “Open Calculator” run locally. The next desktop model request includes up to four actions from the last two minutes, with app or button names and their status.")}
                     Toggle{id:localWorkflows;visible:localApps.checked && !device.selected;text:panel.t("在本机识别窗口文字并执行多步指令","Read windows and run multi-step commands locally")}
                     Foot{visible:localWorkflows.visible && localWorkflows.checked;text:panel.t("试试“启用自动换行，标题设为周报”。与指令加速一起开启时，可核对控件、跟踪移动目标，在文档文件夹生成 Office 文件。","Try “Enable Wrap and set Title to Report”. With acceleration enabled, Quick verifies controls, tracks moving targets and creates Office files in Documents.")}
                     Toggle{id:localWeb;visible:localApps.checked && !device.selected;text:panel.t("直接打开常用网站和搜索结果","Open supported sites and searches directly")}
